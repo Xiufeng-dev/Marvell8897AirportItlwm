@@ -1,0 +1,2 @@
+# Do not publish prebuilt binaries until their corresponding source and firmware terms are ready.
+release/*.zip

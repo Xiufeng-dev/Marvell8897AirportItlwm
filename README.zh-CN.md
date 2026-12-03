@@ -1,0 +1,62 @@
+# Marvell 88W8897 AirportItlwm
+
+**在 macOS 原生 Wi‑Fi 界面中使用 Marvell AVASTAR 88W8897。**
+
+目标设备为配备 PCIe `11ab:2b38` 的 Surface Pro 4。项目复用 [AirportItlwm](https://github.com/OpenIntelWireless/itlwm) v2.2.0 的 `IO80211Controller` / `itl80211`，并实现专用的 `hal_mw8897` 芯片后端。
+
+> 这是针对单一设备与系统组合的个人移植项目。下表状态来自项目交接记录与 fix19 实测，不代表对其他硬件、macOS 版本或使用环境的支持承诺。
+
+## 功能状态
+
+| 功能 | 状态 | 说明 |
+|---|---|---|
+| PCIe 设备初始化、固件启动、HostCmd | ✅ 已实现 | 面向 Marvell 88W8897 PCIe 设备 |
+| 扫描、站点关联、收发数据 | ✅ 已验证 | macOS 原生 Wi‑Fi 接口可获取网络连接 |
+| WPA2-Personal | ✅ 已实现并有实机记录 | HAL 实现四次握手及密钥下发；使用需配置 PSK |
+| 802.11n / HT | ✅ 已启用 | 当前主线以 HT 为目标 |
+| 802.11ac / VHT | 🧪 实验性 | 80 MHz 曾出现严重数据吞吐问题；默认关闭，后续前置改动尚未构建验证 |
+| RX Block Ack 聚合 | ⚠️ 默认关闭 | 实测启用后会显著提前触发 RX 停摆 |
+| 睡眠、省电模式 | 🧪 未验证 | 相关代码默认关闭；不要假设睡眠/唤醒场景已支持 |
+| AWDL、隔空投送与接力 | ❌ 未实现 | 不提供 AWDL 虚拟接口与 peer 发现/传输 |
+| 长期稳定性 | 🧪 仍需验证 | fix19 有 1 小时负载记录，不能据此推断更长时间稳定 |
+
+## 实机记录
+
+项目记录的目标配置为 Surface Pro 4、macOS 12.7.6、x86_64。fix19 修复 RX 环 rollover 相位处理后，记录到 1 小时本地 HTTP 负载，RX 计数超过 715 万帧，测试期间没有观察到 RX 停摆。详见 [发行记录](release/RELEASES.md) 和随包说明。
+
+这些结果是单机测试，不构成兼容性保证。其他设备、固件、路由器、信道和系统版本均需单独验证。
+
+## 下载与安装
+
+fix19 压缩包目前只保留在本机准备目录，**尚未纳入公开 Git 历史或发行附件**。当前源码快照没有包含该二进制的完整对应源码/构建输入，固件再分发条款也尚待核实。待这些材料齐备后，再添加合规的二进制发行包。
+
+## 源码与构建
+
+本仓库准备副本包含 HAL 源码和 AirportItlwm 覆盖文件，但不包含完整 AirportItlwm 上游树及固件材料，**目前不能独立重建 fix19 二进制**。本机准备目录中保留的 fix19 包与此源码快照不是同一构建版本；请勿将两者视为可复现的一组源代码与产物。
+
+构建需要 AirportItlwm v2.2.0、macOS Kernel SDK、Xcode 和适用于目标系统的构建环境。原项目的完整构建/部署说明仍在整理，后续会补充可复现步骤与依赖版本。
+
+## 相关先行工作与“首个”范围
+
+截至 2026-12-03 的公开资料检索中，我们没有找到更早有实机记录、并通过 macOS 原生 Wi‑Fi/AirPort 接口提供 88W8897 无线功能的实现。因此，本项目的谨慎表述是：**据目前检索到的公开资料，这是首个公开记录并经实机验证、通过 macOS 原生 Wi‑Fi/AirPort 接口支持 88W8897 的实现**；不声称它是任何形态下首个 macOS 驱动。
+
+我们也找到相关项目 [samjay22/MarvellW8897](https://github.com/samjay22/MarvellW8897)。其 README 记录了在 macOS Sequoia Recovery 中完成 WPA2 关联、DHCP 和数据传输；同时明确说明其接口为 `IOEthernetController` 形态，不会显示在原生 Wi‑Fi 菜单，完整安装系统运行也尚未验证。它是有实际进展的 88W8897 macOS 移植，但采用不同的系统集成路径。
+
+此结论只覆盖截至上述日期可检索到的公开项目，不能排除未公开、未索引或私人实现。
+## 项目来源
+
+- [OpenIntelWireless/itlwm](https://github.com/OpenIntelWireless/itlwm)：AirportItlwm 外壳与 `itl80211` 基线，v2.2.0。
+- [Linux mwifiex](https://github.com/torvalds/linux/tree/master/drivers/net/wireless/marvell/mwifiex)：芯片命令、数据路径与行为参考。
+
+本仓库项目源码按 GNU GPL 第 2 版（GPL-2.0-only）发布，详见 [LICENSE](LICENSE)。AirportItlwm 派生代码保留其上游版权与许可声明。固件仍受独立第三方条款约束，不因本仓库的 GPL 许可而改变，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+
+当前 fix19 二进制与本仓库源码快照不是同一构建版本，且尚未提供其完整对应源码和构建输入。在补齐对应源码并核清固件再分发条款前，不应公开发布该二进制。
+
+## 已知问题与反馈
+
+- RX 数据路径仍有长时间运行停摆风险；停摆根因尚未确定。
+- 当前扫描/网络切换能力有限；已连接时切换网络可能需要先断开。
+- WPA2 组密钥重协商、睡眠/唤醒电源场景及更长时间稳定性需要继续验证。
+- 暂不支持 AWDL、隔空投送与接力。
+
+反馈问题时请提供设备型号、macOS 版本、驱动包版本和可复现步骤。公开日志前请检查并删除其中的网络地址、MAC、SSID、用户名及其他个人信息。
