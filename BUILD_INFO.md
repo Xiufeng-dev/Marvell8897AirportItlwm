@@ -9,7 +9,8 @@ This manifest identifies the source inputs represented by the fix19 release asse
 - Build time: 2026-11-24 23:19 (UTC+8)
 - Build environment: Xcode 14.2
 - Kext SHA-256: `0361763664d9f094595befa45e100a98bbd3733550d0312a4aefcf9f96397f17`
-- Release ZIP SHA-256: `a06ca125e58c39cad571c41089a10511ba79e70f55d5b8cd7c78f770c546819d`
+- Release ZIP SHA-256 (repacked 2026-12-03): `f48785a71020976e6594c4518d6b6e184b38df252945697e29b386b849a7d200`
+- Previous ZIP SHA-256 (superseded asset): `a06ca125e58c39cad571c41089a10511ba79e70f55d5b8cd7c78f770c546819d`
 
 ## Project source hashes
 

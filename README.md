@@ -18,15 +18,15 @@ This project brings the 88W8897 (`11ab:2b38`) in the Surface Pro 4 to macOS thro
 | 802.11n / HT | Enabled | Current operating target |
 | 802.11ac / VHT | Experimental | Disabled by default; 80 MHz operation has had severe throughput problems |
 | RX Block Ack aggregation | Disabled by default | Enabling RX BA was observed to trigger RX stalls sooner |
-| Sleep and power save | Not validated | Related features remain disabled by default |
+| Hibernate/wake | One cycle tested | Broader sleep and power-save support remains unverified; related features default to disabled |
 | AWDL, AirDrop, Handoff | Not implemented | No AWDL interface or peer/data path |
 | Long-duration stability | In progress | A one-hour test passed; longer stability is not established |
 
 ## Hardware validation
 
-The latest prepared package, **fix19**, corrects the RX ring rollover-phase handling. On the target Surface Pro 4, the project recorded a one-hour local HTTP transfer with 7,157,879 received frames at approximately 2.5–2.7 MB/s and no observed RX stall.
+The **fix19** package corrects RX ring rollover-phase handling. On the target Surface Pro 4, recorded tests include a 45-minute single-stream run, a one-hour local HTTP transfer with 7,157,879 received frames at approximately 2.5–2.7 MB/s, AP switching with WPA2 traffic, and one hibernate/wake cycle. No RX stall was observed during the reported network tests; after the tested wake cycle, the interface reacquired an address and ping and HTTP checks succeeded. The package notes omit private addresses, SSIDs, and credential values.
 
-This is a bounded test on one machine. It does not establish long-term reliability or compatibility with other hardware, firmware, access points, or macOS versions. Sleep testing was not performed for this package.
+These are bounded tests on one machine. One successful hibernate/wake cycle does not establish general sleep support, repeated-cycle reliability, or stability after wake beyond the recorded checks. The results also do not establish long-term reliability or compatibility with other hardware, firmware, access points, or macOS versions.
 
 ## Download and install
 
@@ -37,7 +37,7 @@ The [fix19 release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/relea
 - RX stalls remain possible during longer runs; the firmware-side root cause is not known.
 - Network switching is limited. Switching while connected may require disconnecting first.
 - VHT and RX Block Ack are disabled by default due to data-path stability and throughput issues.
-- Sleep/power-save behavior and WPA2 group-key rekey need further validation.
+- Only one hibernate/wake cycle has been tested; repeated cycles, AP switching after wake, and a post-wake soak longer than one hour remain unverified. Power-save is disabled by default, and WPA2 group-key rekey needs further validation.
 - AWDL, AirDrop, and Handoff are not supported.
 
 ## Source and build status
@@ -59,7 +59,7 @@ One related project, [samjay22/MarvellW8897](https://github.com/samjay22/Marvell
 
 Project source in this repository is licensed under the GNU GPL, version 2 only (GPL-2.0-only); see [LICENSE](LICENSE). Preserve the upstream copyright and license notices in AirportItlwm-derived files. Firmware remains subject to separate third-party terms and is not relicensed by this repository. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
-The fix19 binary does not correspond to the source snapshot in this repository, and the complete corresponding source and build inputs are not included. Do not publish this binary as a GPL release asset until source correspondence and firmware redistribution notices are resolved.
+The fix19 kext hash and project source hashes are recorded in [BUILD_INFO.md](BUILD_INFO.md). The Marvell firmware remains separately licensed; the required notice and restrictions are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and are included in the release ZIP.
 
 ## Reporting an issue
 
