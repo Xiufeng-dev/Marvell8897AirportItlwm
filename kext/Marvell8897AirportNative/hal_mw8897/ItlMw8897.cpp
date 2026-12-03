@@ -244,6 +244,30 @@ ItlMw8897::hwWrite(UInt32 offset, UInt32 value)
 bool
 ItlMw8897::hwBringUp(IOPCIDevice *device)
 {
+    /* A failed (re-)map must not leave the stale "enabled" flag behind. */
+    fSoftc.hwEnabled = false;
+
+    /*
+     * Config space first, MMIO second.
+     *
+     * start() runs during the S4 image restore too, and IOKit waits for it
+     * before the boot can continue. A device that did not come back after a
+     * power transition answers 0xFFFF in config space; mapping BAR2 and then
+     * touching MMIO in that state blocks the boot with no way out (measured
+     * 2026-11-22: every hibernation resume hung on the progress bar, and the
+     * same machine resumes normally with this driver removed). Refuse instead,
+     * so the boot completes without the NIC.
+     */
+    for (UInt32 i = 0; i < 40; i++) {              /* 2 s, 50 ms steps */
+        if (device->configRead16(kIOPCIConfigVendorID) != 0xFFFFu)
+            break;
+        IOSleep(50);
+    }
+    if (device->configRead16(kIOPCIConfigVendorID) == 0xFFFFu) {
+        MWLOG("hw: device absent in config space - refusing to map BAR2");
+        return false;
+    }
+    fSoftc.bar2Base = device->configRead32(kIOPCIConfigBaseAddress2);
     fSoftc.bar2Map = device->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
     if (fSoftc.bar2Map == NULL) {
         MWLOG("hw: BAR2 map FAILED (vendor 0x%04x device 0x%04x)",
@@ -311,11 +335,40 @@ ItlMw8897::hwBringUp(IOPCIDevice *device)
         if (fSoftc.chPtrLock == NULL)
             MWLOG("hw: chPtrLock alloc failed, 0xC05C publish cannot be atomic");
     }
+    /*
+     * One command at a time across all threads. Without it the ITCM scan and
+     * the association probes demonstrably consume each other's responses
+     * (measured 2026-11-21 23:36: 0x0086 got 0x80a4's completion and vice
+     * versa, then every read timed out).
+     */
+    if (fSoftc.cmdLock == NULL) {
+        fSoftc.cmdLock = IOLockAlloc();
+        if (fSoftc.cmdLock == NULL)
+            MWLOG("hw: cmdLock alloc failed, command channel is unsynchronised");
+    }
+    /* P7: short critical sections around the firmware power state. Never held
+     * while a HostCmd is in flight (see the design's lock order). */
+    if (fSoftc.psLock == NULL) {
+        fSoftc.psLock = IOLockAlloc();
+        if (fSoftc.psLock == NULL)
+            MWLOG("hw: psLock alloc failed, power state is advisory only");
+    }
 
     MWLOG("hw: BAR2 mapped len=0x%llx, memory+busmaster ON", (unsigned long long)fSoftc.regLen);
     MWLOG("hw: scratch0=0x%08x scratch2=0x%08x scratch3=0x%08x scratch15=0x%08x",
           hwRead(MW8897_SCRATCH_0), hwRead(MW8897_SCRATCH_2),
           hwRead(MW8897_SCRATCH_3), hwRead(MW8897_SCRATCH_15));
+    /* Read-only: what the PCIe link's power management looks like before the
+     * firmware is up, so a later survey has something to be compared with. */
+    mwAspmSurvey("bring-up");
+    /*
+     * Take the link out of ASPM L1 and its substates before the firmware
+     * runs. This is the one upstream-documented prevention for the 8897 data
+     * engine dying under traffic (see mwAspmQuiesce).
+     */
+    mwAspmQuiesce("bring-up");
+    /* Read-only: arms the resetmode=5 rail path only if SBRG checks out. */
+    (void)mwGpioProbe();
     return true;
 }
 
@@ -444,12 +497,54 @@ ItlMw8897::hwAckHostInt()
  * in rspDma at SCRATCH_4/5), but it means event notifications are dropped, not
  * processed. Stage C1 replaces this with a real event drain.
  */
+/*
+ * Command channel serialisation (2026-11-21).
+ *
+ * hwSendCommand() is called from more than one thread - the RX service thread
+ * (RSSI poll, ITCM scan, capture, firmware dump) and the join/association
+ * thread (scan, associate, probes). The cmdInFlight flag was only ever a hint:
+ * checking it and then setting it is not atomic, so two callers could both get
+ * in. With the ITCM scan issuing up to 16k reads per pass that race became
+ * routine - measured 23:36, the log shows
+ *   cmd 0x0086: unexpected response command 0x80a4
+ *   cmd 0x00a4: unexpected response command 0x8086
+ * i.e. each caller consumed the other's completion, after which every 0x0086
+ * timed out and the pass produced garbage.
+ *
+ * The lock is taken for the whole command (arm, wait, read response), which is
+ * exactly the serialisation cmdInFlight was meant to provide.
+ */
 bool
 ItlMw8897::hwSendCommand(UInt16 cmd, UInt16 action, UInt16 bodyLen,
                          const void *body, UInt32 timeoutMs,
                          UInt8 **resp, UInt16 *respSize, UInt16 *result)
 {
+    if (fSoftc.cmdLock == NULL) {
+        MWLOG("cmd 0x%04x: command lock missing, refusing to send", cmd);
+        return false;
+    }
+    IOLockLock(fSoftc.cmdLock);
+    const bool ok = hwSendCommandLocked(cmd, action, bodyLen, body, timeoutMs,
+                                        resp, respSize, result);
+    IOLockUnlock(fSoftc.cmdLock);
+    return ok;
+}
+
+bool
+ItlMw8897::hwSendCommandLocked(UInt16 cmd, UInt16 action, UInt16 bodyLen,
+                               const void *body, UInt32 timeoutMs,
+                               UInt8 **resp, UInt16 *respSize, UInt16 *result)
+{
     (void)action;
+    /*
+     * Nothing may reach the chip between wake and the deferred re-init.
+     * This runs on the service thread while the power-management callback is
+     * waiting to acknowledge; a 15 s HostCmd timeout loop inside the gate blocks
+     * that acknowledge and the boot never leaves the progress bar (measured
+     * 2026-11-22, three builds in a row).
+     */
+    if (fSoftc.resumeReinit && !fSoftc.resumeInitActive)
+        return false;
     if (fSoftc.cmdDma == NULL || fSoftc.rspDma == NULL) {
         MWLOG("cmd 0x%04x: DMA not allocated", cmd);
         return false;
@@ -508,6 +603,21 @@ ItlMw8897::hwSendCommand(UInt16 cmd, UInt16 action, UInt16 bodyLen,
     if (mwFwAsleep()) {
         MWLOG("cmd 0x%04x: fw asleep (cookie=0x%08x), waking", cmd, cookie0);
         const bool woke = mwWakeCard();
+        /*
+         * Upstream resets the card when the firmware stops answering wakeups
+         * (init.c:51 wakeup_timer_fn); before 2026-11-20 we only logged it.
+         * The count is consecutive: one successful wake clears it.
+         */
+        if (woke) {
+            fSoftc.wakeFails = 0;
+            if (fSoftc.hsOn || fSoftc.autoDsOn || fSoftc.psModeOn)
+                mwPsSetState(MW_PS_AWAKE, "command wake");
+        } else if (fSoftc.wakeFails < 0xFFFFu) {
+            fSoftc.wakeFails++;
+            if ((fSoftc.hsOn || fSoftc.autoDsOn || fSoftc.psModeOn) &&
+                fSoftc.wakeFails >= 3u)
+                mwPsSetState(MW_PS_RECOVERY_REQUIRED, "three wake failures");
+        }
         const UInt32 cookie1 = fSoftc.sleepCookie
             ? *(volatile UInt32 *)fSoftc.sleepCookie->getBytesNoCopy() : 0;
         MWLOG("cmd 0x%04x: wake %s (cookie 0x%08x -> 0x%08x)", cmd,
@@ -564,6 +674,13 @@ ItlMw8897::hwSendCommand(UInt16 cmd, UInt16 action, UInt16 bodyLen,
     UInt32 st = 0, waited = 0;
     fSoftc.cmdInFlight = 1;
     while (waited < timeoutMs) {
+        /* A command that was frozen by the sleep must abort here, before it
+         * reads the powered-down chip again. The resume init itself sets
+         * resumeInitActive and is therefore not affected. */
+        if (fSoftc.resumeReinit && !fSoftc.resumeInitActive) {
+            fSoftc.cmdInFlight = 0;
+            return false;
+        }
         st = hwRead(MW8897_HOST_INT_STATUS);
         if (st & MW8897_HOST_INTR_CMD_DONE)
             break;
@@ -640,17 +757,27 @@ ItlMw8897::hwSendCommand(UInt16 cmd, UInt16 action, UInt16 bodyLen,
          * reg->fw_status = SCRATCH_3 (pcie.c:2346), and HOST_INT_STATUS_MASK
          * says whether CMD_DONE could reach us at all.
          */
-        MWLOG("cmd 0x%04x: timeout after %u ms (host_int=0x%08x preint=0x%08x "
-              "cpu_int=0x%08x pb=%u cpu@0=0x%08x cpu@50us=0x%08x "
-              "cpu@500us=0x%08x fwstat=0x%08x mask=0x%08x rsp_len=%u "
-              "rsp_type=0x%04x rsp_cmd=0x%04x rsp_result=0x%04x accept=%u "
-              "cookie=0x%08x)",
-              cmd, waited, st, preInt, hwRead(MW8897_CPU_INT_STATUS),
-              probeB ? 1u : 0u, cpuT0, cpuT50, cpuT500,
-              hwRead(MW8897_SCRATCH_3), hwRead(MW8897_HOST_INT_STATUS_MASK),
-              lateLen, lateType, lateCmd, lateResult, lateOk ? 1u : 0u,
-              fSoftc.sleepCookie
-                  ? *(volatile UInt32 *)fSoftc.sleepCookie->getBytesNoCopy() : 0);
+        /*
+         * Same rate limit as the short line below: the diagnostic path can
+         * produce thousands of these, and each one is the most expensive line
+         * in the driver. First four and then one in 64 keeps the forensic
+         * detail (register snapshot at the failure) without the storm.
+         */
+        if (fSoftc.cmdTimeoutLogs < 4u ||
+            (fSoftc.cmdTimeoutLogs & 0x3Fu) == 0) {
+            MWLOG("cmd 0x%04x: timeout after %u ms (host_int=0x%08x "
+                  "preint=0x%08x cpu_int=0x%08x pb=%u cpu@0=0x%08x "
+                  "cpu@50us=0x%08x cpu@500us=0x%08x fwstat=0x%08x "
+                  "mask=0x%08x rsp_len=%u rsp_type=0x%04x rsp_cmd=0x%04x "
+                  "rsp_result=0x%04x accept=%u cookie=0x%08x)",
+                  cmd, waited, st, preInt, hwRead(MW8897_CPU_INT_STATUS),
+                  probeB ? 1u : 0u, cpuT0, cpuT50, cpuT500,
+                  hwRead(MW8897_SCRATCH_3), hwRead(MW8897_HOST_INT_STATUS_MASK),
+                  lateLen, lateType, lateCmd, lateResult, lateOk ? 1u : 0u,
+                  fSoftc.sleepCookie
+                      ? *(volatile UInt32 *)fSoftc.sleepCookie->getBytesNoCopy()
+                      : 0);
+        }
     }
     /*
      * PROBE C - RETIRED 2026-10-29 21:35, and deliberately not replaced.
@@ -716,11 +843,21 @@ ItlMw8897::hwSendCommand(UInt16 cmd, UInt16 action, UInt16 bodyLen,
         if (fSoftc.cmdTimeouts >= 3) {
             fSoftc.radioDegraded = true;
             MWLOG("cmd 0x%04x: %u timeouts in a row, radio marked degraded, "
-                  "no further register access", cmd, fSoftc.cmdTimeouts);
-        } else {
+                  "no further register access", cmd, (unsigned)fSoftc.cmdTimeouts);
+        } else if (fSoftc.cmdTimeoutLogs < 4u ||
+                   (fSoftc.cmdTimeoutLogs & 0x3Fu) == 0) {
+            /*
+             * Bounded (2026-11-21). The ITCM scan issues up to 16k diagnostics
+             * per pass and every one of them logs; against a wedged firmware
+             * measured 13:47, 567 of the 784 kernel-ring lines were timeout
+             * reports, which pushed the scan's own capture report out of the
+             * buffer. First four, then one in 64; the counter keeps the truth.
+             */
             MWLOG("cmd 0x%04x: timeout %u/3, radio left usable", cmd,
-                  fSoftc.cmdTimeouts);
+                  (unsigned)fSoftc.cmdTimeouts);
         }
+        if (fSoftc.cmdTimeoutLogs < 0xFFFFFFFFu)
+            fSoftc.cmdTimeoutLogs++;
         return false;
     }
     if (!intOk && !viaRetry) {
@@ -746,7 +883,19 @@ ItlMw8897::hwSendCommand(UInt16 cmd, UInt16 action, UInt16 bodyLen,
     if (result) *result = rh->result;
     if (resp)   *resp = rsp + MW8897_INTF_HDR + sizeof(MwHostCmdHdr);
     if (rh->command != (UInt16)(cmd | 0x8000)) {
-        MWLOG("cmd 0x%04x: unexpected response command 0x%04x", cmd, rh->command);
+        /*
+         * Bounded log (2026-11-21). This firmware answers the ADDBA decline
+         * (0x00CF) with command 0x0000, and an AP that keeps re-requesting
+         * block-ack makes that a storm: measured 12:39, 1590 of the 1596 lines
+         * in the kernel ring were this one message, which pushed every other
+         * diagnostic line (aspm, memscan, link) out of the buffer. The counter
+         * keeps the fact; the first four and then one in 128 keep the log.
+         */
+        fSoftc.cmdMismatch++;
+        if (fSoftc.cmdMismatch <= 4 || (fSoftc.cmdMismatch & 0x7Fu) == 0) {
+            MWLOG("cmd 0x%04x: unexpected response command 0x%04x (#%u)",
+                  cmd, rh->command, (unsigned)fSoftc.cmdMismatch);
+        }
     }
     return true;
 }
@@ -773,8 +922,15 @@ ItlMw8897::hwDownloadFirmware()
     hwWrite(MW8897_HOST_INT_MASK, 0);
     UInt32 offset = 0;
     int block = 0, retries = 0;
+    const UInt32 dlStart = (UInt32)mwAbsMs();
 
     while (offset < kMw8897FwLen) {
+        /* Hard wall-clock cap: the per-block waits add up to minutes on a
+         * chip that is not there, and this path can run during boot. */
+        if ((UInt32)mwAbsMs() - dlStart > 15000u) {
+            MWLOG("fw: download aborted after 15 s at %u", offset);
+            return false;
+        }
         UInt32 len = 0;
         for (int t = 0; t < 100; t++) {
             len = hwRead(MW8897_SCRATCH_2);
@@ -1133,6 +1289,29 @@ ItlMw8897::mwFreezeCapture(const char *reason)
     mwTrace("freeze snapshot");
 
     /*
+     * The 16 fixed words first: the cheapest cross-check, and it must run
+     * before the scan below occupies the command channel. It used to be called
+     * only from the data-loss ladder, which meant the frzstall capture (the
+     * one that actually fires first) carried no memory read at all - measured
+     * 2026-11-21 13:18, the first real stall produced two captures with no
+     * probe because of that.
+     */
+    mwMemProbe(reason != NULL ? reason : "freeze");
+
+    /*
+     * Link power state at the moment of the capture: read-only config space,
+     * and the one measurement that says whether ASPM L1/L1.x was in play.
+     */
+    mwAspmSurvey(reason != NULL ? reason : "freeze");
+
+    /*
+     * Chunked ITCM scan first (memscan=1): it asks the command CPU which words
+     * changed, which is the one question the 0xCF4 dump cannot answer once the
+     * firmware stops serving it. Read-only, bounded by memscan_capture ms.
+     */
+    mwMemScanCapture(reason != NULL ? reason : "freeze");
+
+    /*
      * Firmware memory dump, last in the capture and before any rebuild: this is
      * the only moment when the chip still holds the state that killed it. Off
      * unless the tune file set fwdump=<bytes>, and bounded inside.
@@ -1440,6 +1619,52 @@ ItlMw8897::hwPollEvents(bool ackInt)
             mwTrace(eid == 0x034 ? "delba" : "ba timeout");
         }
 
+        /*
+         * Events this HAL still does not act on (2026-11-18, task 6-3).
+         *
+         * These are counted, never handled - deliberately. The open question is
+         * whether the firmware reports a power-state transition (PS_AWAKE /
+         * PS_SLEEP), a TX-flow-control pause (TX_DATA_PAUSE) or a host-sleep
+         * action request (HS_ACT_REQ) at the moment RX submission stops. Every
+         * capture so far had no counter for them, so "the firmware never sent
+         * one" and "it sent one and we ignored it" were indistinguishable.
+         *
+         * IDs and names come from two independent sources that agree: mwifiex
+         * (reference/mwifiex/src/fw.h:533-591) and the Windows driver's event
+         * dispatcher, which keys on 0x80000000|id (artifacts/windows-driver,
+         * disassembled 2026-11-18: 0x8000000a/0b PS_AWAKE/PS_SLEEP,
+         * 0x80000055 TX_DATA_PAUSE, 0x80000047 HS_ACT_REQ).
+         *
+         * Logging is bounded: first occurrence, then every 128th, so a firmware
+         * that repeats one of these every tick cannot flood the kernel log.
+         */
+        switch (eid) {
+        case 0x00a: fSoftc.evtPsAwake++;     break;
+        case 0x00b: fSoftc.evtPsSleep++;     break;
+        case 0x055: fSoftc.evtTxPause++;     break;
+        case 0x047: fSoftc.evtHsAct++;       break;
+        case 0x059: fSoftc.evtRxbaSync++;    break;
+        case 0x02b: fSoftc.evtPortRelease++; break;
+        case 0x017: fSoftc.evtWmm++;         break;
+        default: break;
+        }
+        if (fSoftc.hsOn || fSoftc.autoDsOn || fSoftc.psModeOn)
+            mwPsEvent(eid);
+        if (eid == 0x00a || eid == 0x00b || eid == 0x055 || eid == 0x047) {
+            const UInt32 seen = (eid == 0x00a) ? fSoftc.evtPsAwake :
+                                (eid == 0x00b) ? fSoftc.evtPsSleep :
+                                (eid == 0x055) ? fSoftc.evtTxPause
+                                               : fSoftc.evtHsAct;
+            if (seen == 1 || (seen & 0x7f) == 0) {
+                const char *what = (eid == 0x00a) ? "PS_AWAKE" :
+                                   (eid == 0x00b) ? "PS_SLEEP" :
+                                   (eid == 0x055) ? "TX_DATA_PAUSE"
+                                                  : "HS_ACT_REQ";
+                MWLOG("event: id=0x%03x %s seen %u time(s) - counted, not acted on",
+                      eid, what, (unsigned)seen);
+            }
+        }
+
         d->paddr = 0;
         d->len   = 0;
         d->flags = 0;
@@ -1701,6 +1926,276 @@ ItlMw8897::mwSendDelba(UInt8 tid, UInt8 initiator)
  * full bars), then start a fresh join for the configured SSID - which is also
  * the "scan on its own" behaviour that was missing.
  */
+/*
+ * The chip has just been initialised (power-on, reset or firmware re-download):
+ * put every piece of host-side state back to what it is at bring-up, then let
+ * net80211 rescan.
+ *
+ * The event read pointer is the part that matters. Upstream rebuilds the rings
+ * in mwifiex_reinit_sw() for exactly this reason; here the phase bit is spelled
+ * out at the bring-up site (see the evtRd comment in hwRadioBringUp): the ring
+ * index carries a phase the firmware flips when it wraps, so a stale pointer
+ * makes hwPollEvents() report "no events" forever, the firmware never gets its
+ * event ring acknowledged, and every command issued afterwards waits for a
+ * completion that cannot arrive. That is what froze the machine on the AP join
+ * after the first successful hibernation resume (2026-11-23 01:0x): the wake
+ * path reset the RX pointer but kept evtRd from the previous boot.
+ */
+bool
+ItlMw8897::mwChipBackOnline()
+{
+    struct ieee80211com *ic = &fSoftc.ic;
+
+    fSoftc.evtRd = 0x80;                 /* phase bit set at power-on */
+    fSoftc.rxWr = fSoftc.rxWrLast = 0;
+    fSoftc.rxRd = MW8897_RX_WRAP_BIT;    /* wrap marker set, as upstream */
+    hwWrite(MW8897_SCRATCH_10, fSoftc.evtRd);
+
+    fSoftc.cmdInFlight = 0;
+    fSoftc.cmdTimeouts = 0;
+    fSoftc.assocAid = 0;
+    fSoftc.assocStatus = 0;
+    /*
+     * A freshly downloaded firmware starts both rings at zero, so the host
+     * side has to follow. The restart pipeline already did this before
+     * hwRadioBringUp(); the wake path now shares the same routine, and leaving
+     * txWr at its pre-sleep value makes the first post-resume submission land
+     * in a slot the new firmware does not expect (txRd never matches again).
+     */
+    fSoftc.txWr = 0;
+    fSoftc.txRd = 0;
+    fSoftc.txBatchOpen = false;
+    fSoftc.txPending = 0;
+    fSoftc.txStallTicks = 0;
+    fSoftc.txStalled = false;
+    fSoftc.txBaTids = 0;
+    fSoftc.txBaDone = 0;
+    /* New link: start both stall windows from here. */
+    fSoftc.rxProgressMs = fSoftc.msNow;
+    fSoftc.rxProgressAbsMs = mwAbsMs();
+    mwWpaForget();
+    mwWpaSetPort(false);
+    ieee80211_set_link_state(ic, LINK_STATE_DOWN);
+
+    hwPollEvents(true);                  /* drop whatever the old session left */
+    const bool ok = hwEnableDataPath();
+    if (ok) {
+        hwPollEvents(true);
+        hwScan();
+    }
+    fSoftc.scanDone = true;
+    if (ok && ic->ic_des_esslen > 0)
+        hwStartJoinThread();
+    return ok;
+}
+
+
+/*
+ * Recovery state machine (2026-11-23).
+ *
+ * Windows' WDI power handler has three branches (FW still alive / FW gone /
+ * device not accessible); mwifiex has one full reinit (mwifiex_reinit_sw) for
+ * the reset/D3cold case.  This is the macOS equivalent: transport first, then
+ * the firmware cookie decides between the alive path and the full cold path.
+ * No MMIO/HostCmd is allowed before mwTransportUp() returns true.
+ */
+enum {
+    MW_REC_ABSENT = 0,
+    MW_REC_TRANSPORT,
+    MW_REC_BOOTROM,
+    MW_REC_FW_ALIVE,
+    MW_REC_RINGS,
+    MW_REC_DATA_PATH,
+    MW_REC_MLME,
+    MW_REC_DEGRADED
+};
+enum { MW_REC_T_RESUME = 1, MW_REC_T_RESTART = 2 };
+enum { MW_FW_BOOTROM = 0, MW_FW_ALIVE = 1, MW_FW_ABSENT = 2 };
+
+static const char *
+mwRecName(UInt32 s)
+{
+    switch (s) {
+    case MW_REC_ABSENT:     return "absent";
+    case MW_REC_TRANSPORT:  return "transport";
+    case MW_REC_BOOTROM:    return "bootrom";
+    case MW_REC_FW_ALIVE:   return "fw-alive";
+    case MW_REC_RINGS:      return "rings";
+    case MW_REC_DATA_PATH:  return "data-path";
+    case MW_REC_MLME:       return "mlme";
+    case MW_REC_DEGRADED:   return "degraded";
+    default:                return "?";
+    }
+}
+
+void
+ItlMw8897::mwSetRecoveryState(UInt32 state)
+{
+    const bool changed = (fSoftc.recoveryState != state);
+    fSoftc.recoveryState = state;
+    if (changed)
+        MWLOG("recover: state -> %s", mwRecName(state));
+    if (fSoftc.dev != NULL)
+        fSoftc.dev->setProperty("mw8897.recovery", mwRecName(state));
+}
+
+/*
+ * Transport: config space -> BAR2 -> memory/bus master.  Always releases the
+ * old mapping first, so a power cut that moved or cleared BAR2 cannot leave a
+ * stale regs pointer behind.  hwBringUp() itself now clears hwEnabled on entry
+ * and only sets it again on success.
+ */
+bool
+ItlMw8897::mwTransportUp()
+{
+    if (fSoftc.dev == NULL)
+        return false;
+
+    const UInt32 barNow =
+        fSoftc.dev->configRead32(kIOPCIConfigBaseAddress2);
+    /* FLR/SBR can leave BAR2 at 0x0000000c or any other non-zero value, not
+     * only 0; the saved enumeration value is the only correct one. */
+    if (fSoftc.bar2Base != 0 && barNow != fSoftc.bar2Base) {
+        fSoftc.dev->configWrite32(kIOPCIConfigBaseAddress2, fSoftc.bar2Base);
+        IOSleep(20);
+    }
+    if (fSoftc.bar2Map != NULL) {
+        fSoftc.bar2Map->release();
+        fSoftc.bar2Map = NULL;
+    }
+    fSoftc.regs = NULL;
+
+    if (!hwBringUp(fSoftc.dev)) {
+        fSoftc.hwEnabled = false;
+        mwSetRecoveryState(MW_REC_ABSENT);
+        return false;
+    }
+    mwSetRecoveryState(MW_REC_TRANSPORT);
+    return true;
+}
+
+/*
+ * Firmware cookie, after transport is known good.  This is the same signal as
+ * Windows' 0xCFC/0xCF0 == 0xFEDCBA00 check and mwifiex's fw_status poll.
+ */
+UInt32
+ItlMw8897::mwFwState()
+{
+    UInt32 st = 0xFFFFFFFFu;
+    for (UInt32 i = 0; i < 40; i++) {      /* 2 s, 50 ms steps */
+        st = hwRead(MW8897_SCRATCH_3);
+        if (st != 0xFFFFFFFFu)
+            break;
+        IOSleep(50);
+    }
+    if (st == 0xFFFFFFFFu)
+        return MW_FW_ABSENT;
+    if (st == MW8897_FW_READY)
+        return MW_FW_ALIVE;
+    return MW_FW_BOOTROM;
+}
+
+bool
+ItlMw8897::mwRecoverFail(const char *why)
+{
+    MWLOG("recover: FAILED at %s (state=%s)",
+          why != NULL ? why : "?", mwRecName(fSoftc.recoveryState));
+    fSoftc.radioUp = false;
+    fSoftc.radioDegraded = true;
+    fSoftc.scanDone = true;
+    fSoftc.joinPending = 0;
+    fSoftc.assocPending = 0;
+    ieee80211_set_link_state(&fSoftc.ic, LINK_STATE_DOWN);
+    mwSetRecoveryState(MW_REC_DEGRADED);
+    return false;
+}
+
+bool
+ItlMw8897::mwRecover(UInt32 trigger)
+{
+    /* Recovery owns the degraded latch: clear it before the transport read,
+     * then put it back on any failure. Without this, hwRead()/hwWrite()
+     * refuse every register on a retry after a timeout. */
+    fSoftc.radioDegraded = false;
+
+    if (!mwTransportUp())
+        return mwRecoverFail("transport");
+
+    const UInt32 fw = mwFwState();
+    if (fw == MW_FW_ABSENT)
+        return mwRecoverFail("firmware/device did not answer");
+
+    if (fw == MW_FW_ALIVE) {
+        mwSetRecoveryState(MW_REC_FW_ALIVE);
+        MWLOG("recover: firmware alive (scr3=0x%08x), no re-download",
+              (unsigned)MW8897_FW_READY);
+        /*
+         * Resume: the chip kept running, so its ring pointers, our host
+         * phases and the association all survived.  Only the interrupt mask
+         * was dropped in hwSuspendPrep(); the caller restores it.
+         */
+        if (trigger == MW_REC_T_RESUME) {
+            /*
+             * S3 only: the firmware survived, so a Host Sleep configuration
+             * from hwSuspendPrep() is still armed. Cancel it before any data
+             * command (mwifiex_pcie_resume -> mwifiex_cancel_hs). S4 never
+             * gets here; it takes the cold path and mwRadioBringUp resets the
+             * flags.
+             */
+            if (fSoftc.hsOn && fSoftc.hsConfigured)
+                (void)mwHsCancel();
+            return true;
+        }
+        /*
+         * Restart with a live firmware (resetmode=4 sends FUNC_SHUTDOWN but
+         * does not power-cycle).  Re-enable the data path without resetting
+         * host phases, then rescan; a failed MAC_CONTROL/scan is not a
+         * "success" just because the cookie is still there.
+         */
+        hwPollEvents(true);
+        if (!hwEnableDataPath())
+            return mwRecoverFail("MAC_CONTROL on alive fw");
+        hwPollEvents(true);
+        if (!hwScan())
+            return mwRecoverFail("scan on alive fw");
+        fSoftc.scanDone = true;
+        if (fSoftc.ic.ic_des_esslen > 0)
+            hwStartJoinThread();
+        mwSetRecoveryState(MW_REC_MLME);
+        return true;
+    }
+
+    /* Boot ROM: the full cold path (Windows "FW gone", mwifiex reinit_sw). */
+    mwSetRecoveryState(MW_REC_BOOTROM);
+    MWLOG("recover: firmware gone (scr3 != 0x%08x), full re-init",
+          (unsigned)MW8897_FW_READY);
+    fSoftc.radioDegraded = false;
+    fSoftc.cmdInFlight = 0;
+    fSoftc.cmdTimeouts = 0;
+    fSoftc.rxResyncs = 0;
+    fSoftc.rxEscalations = 0;
+    fSoftc.rxWr = fSoftc.rxWrLast = 0;
+    fSoftc.rxRd = MW8897_RX_WRAP_BIT;
+    fSoftc.evtRd = 0x80;
+    fSoftc.txWr = fSoftc.txRd = 0;
+    fSoftc.txBatchOpen = false;
+    fSoftc.txPending = 0;
+    fSoftc.txStallTicks = 0;
+    fSoftc.txStalled = false;
+    fSoftc.txBaTids = 0;
+    fSoftc.txBaDone = 0;
+    fSoftc.rxProgressMs = fSoftc.msNow;
+    fSoftc.rxProgressAbsMs = mwAbsMs();
+
+    if (!hwRadioBringUp())
+        return mwRecoverFail("firmware download/rings/HW spec");
+    mwSetRecoveryState(MW_REC_RINGS);
+    if (!mwChipBackOnline())
+        return mwRecoverFail("data path/scan");
+    mwSetRecoveryState(MW_REC_MLME);
+    return true;
+}
+
 void
 ItlMw8897::mwHandleLinkLost()
 {
@@ -1765,6 +2260,27 @@ ItlMw8897::mwHandleLinkLost()
 }
 
 /*
+ * RX ring "not empty" test, using mwifiex's 8897 phase encoding.
+ *
+ * The host read pointer starts with the rollover bit set while the firmware
+ * write pointer starts at zero. Empty is therefore
+ *
+ *     (wr & 0x3FF) == (rd & 0x3FF)  &&  (wr & 0x400) != (rd & 0x400)
+ *
+ * and the loop runs in the complement. Comparing the two packed values for
+ * plain equality (what this driver did before 2026-11-24) starts by treating
+ * the initial 0x400/0x000 pair as non-empty, silently drains one whole circle
+ * of zero-length descriptors, and then runs the ring in-phase with the
+ * firmware - a different protocol from the one mwifiex uses for this part.
+ */
+static inline bool
+mwRxRingNotEmpty(UInt32 wr, UInt32 rd)
+{
+    return ((wr & MW8897_RX_IDX_MASK) != (rd & MW8897_RX_IDX_MASK)) ||
+           ((wr & MW8897_RX_WRAP_BIT) == (rd & MW8897_RX_WRAP_BIT));
+}
+
+/*
  * RX ring drain. Port of P3 pollRx (Marvell8897.cpp:2136-2284) with the
  * protocol consumers removed: C1a only counts/classifies frames to learn
  * whether the firmware delivers radio traffic inside this kext. The buffer
@@ -1787,21 +2303,17 @@ ItlMw8897::hwPollRx()
     UInt32 handled = 0;
 
     /*
-     * Pointer comparison and advance are the proven P3 form: both sides are
-     * the packed {rollover bit, 5-bit index} value, an empty ring means
-     * rd == wr, and the advance normalises the index to 0..31 while flipping
-     * the rollover bit exactly when it wraps (Marvell8897.cpp:2140-2144,
-     * TxRingArith.h:49-56), which is also mwifiex's mw8897RxRingNext.
-     *
-     * Measured 2026-10-31 00:08 with the old code: the read pointer started at
-     * 0 while the firmware's write pointer carries the rollover bit, and it
-     * counted monotonically, so the two never matched again and every 4 ms tick
-     * re-read all 32 descriptors - rx.fed=43012 while tcpdump saw four frames
-     * on the wire in 12 s. The browser loading one page and then stalling is
-     * exactly what a stack fed stale duplicate frames looks like.
+     * Pointer comparison and advance follow mwifiex's 8897 phase encoding:
+     * both sides are {rollover bit, 5-bit index}, but the host read pointer
+     * carries the opposite rollover bit from the firmware write pointer when
+     * the ring is empty (rd = wr ^ 0x400), and the advance normalises the
+     * index to 0..31 while flipping the rollover bit exactly when it wraps
+     * (Marvell8897.cpp:2140-2144, TxRingArith.h:49-56). The earlier plain
+     * `rd != wr` comparison drained a zero-length circle at boot and then
+     * ran the ring in-phase, which is not the protocol the firmware uses.
      */
     UInt8 stage[MW8897_RX_BUF_SIZE];
-    while (rd != wr && handled < 32) {
+    while (mwRxRingNotEmpty(wr, rd) && handled < 32) {
         UInt32 idx = rd & (MW8897_MAX_TXRX_BD - 1);
         const UInt8 *buf = base + idx * MW8897_RX_BUF_SIZE;
         /*
@@ -1830,7 +2342,7 @@ ItlMw8897::hwPollRx()
              * conversion in both directions - the same contract our TX side
              * relies on (mwTxDataFrame converts to 802.3 before hwTxSend).
              * Measured 2026-10-29 17:27: the first drained frames read
-             * `len=60 fc=0xffff`, which is `dst = <private-mac>`, i.e. a
+             * `len=60 fc=0xffff`, which is `dst = ff:ff:ff:ff:ff:ff`, i.e. a
              * 60-byte broadcast - real traffic, not garbage.
              *
              * Classification is P3's (Marvell8897.cpp:2161-2170) because it is
@@ -1880,6 +2392,16 @@ ItlMw8897::hwPollRx()
             d->offset   = 0;
             d->flags    = MW8897_RX_BD_FLAGS;
             __sync_synchronize();
+            /*
+             * With an IOVA the descriptor ring itself is a bounce copy. Push
+             * this descriptor to the device before the read pointer below is
+             * published, exactly like mwifiex's dma_map_single() makes the
+             * rewritten descriptor visible before it writes rx_rdptr.
+             */
+            if (fSoftc.rxRingMap != NULL)
+                fSoftc.rxRingMap->writeBytes(
+                    (UInt64)idx * MW8897_TXRX_BD_SIZE, d,
+                    MW8897_TXRX_BD_SIZE);
         }
 
         /*
@@ -1896,28 +2418,19 @@ ItlMw8897::hwPollRx()
             fSoftc.rxRd = roll | idxNext;
         }
         /*
-         * The pointer is published once per drain, not once per frame.
-         *
-         * hwPublishPtrs() is a read-modify-write of a PCIe register; doing it
-         * for every frame put two MMIO transactions on the hot path and capped
-         * the drain at about 430 frames/s (measured 2026-10-31, 482 KB/s on a
-         * local download while the same AP through the USB adapter did
-         * 18.6 MB/s). Nothing needs the firmware to see the read pointer after
-         * each individual frame: the ring has 32 slots, so one publish per
-         * millisecond tick frees plenty.
+         * Publish this descriptor's read pointer, then read the firmware's
+         * write pointer back — the exact order of
+         * mwifiex_pcie_process_recv_data() (pcie.c:1637-1648). The read-back
+         * both flushes the posted 0xC05C write and refreshes `wr` for the next
+         * loop iteration. Publishing once per drain was a throughput
+         * optimisation (2026-10-31: per-frame MMIO capped the drain at
+         * ~430 frames/s), but it leaves up to 32 freed descriptors invisible
+         * to the firmware until the tick ends; this revision follows upstream
+         * and lets the measurement decide whether that was also the RX stall.
          */
         handled++;
+        wr = hwPublishPtrs();
         rd = fSoftc.rxRd & MW8897_RX_PTR_MASK;
-        wr = hwRead(MW8897_RX_WR_PTR) & MW8897_RX_PTR_MASK;
-    }
-    if (handled) {
-        if (fSoftc.rxRingMap != NULL) {
-            UInt8 *rp = (UInt8 *)fSoftc.rxRing->getBytesNoCopy();
-            if (rp != NULL)
-                fSoftc.rxRingMap->writeBytes(
-                    0, rp, MW8897_MAX_TXRX_BD * MW8897_TXRX_BD_SIZE);
-        }
-        hwPublishPtrs();
     }
     /*
      * No hwAckHostInt() here. HOST_INT_STATUS is a single register shared with
@@ -1939,7 +2452,7 @@ ItlMw8897::hwPollRx()
  * pointers, so every writer has to read-modify-write. TX writes it from the
  * command gate; the RX service thread writes it from its own thread.
  */
-void
+UInt32
 ItlMw8897::hwPublishPtrs()
 {
     if (fSoftc.chPtrLock)
@@ -1957,8 +2470,23 @@ ItlMw8897::hwPublishPtrs()
      * happen with the shadow, and it also removes one MMIO read from the drain.
      */
     hwWrite(MW8897_TX_RX_PTR, fSoftc.txWr | (fSoftc.rxRd & 0x7FF));
+    /*
+     * Read the RX write pointer right after publishing the read pointer,
+     * exactly as mwifiex_pcie_process_recv_data() does (pcie.c:1639-1648).
+     * It serves two purposes: it flushes the posted write that carries the new
+     * read pointer (the 88W8897's known ASPM-sensitive posted-write problem),
+     * and it returns the firmware's current write pointer so the drain loop can
+     * continue without a second read. ptrflush=0 keeps the old no-read-back
+     * behaviour for a single-variable comparison.
+     */
+    UInt32 wr = fSoftc.rxWr;
+    if (fSoftc.ptrFlush != 0) {
+        wr = hwRead(MW8897_RX_WR_PTR) & MW8897_RX_PTR_MASK;
+        fSoftc.rxWr = wr;
+    }
     if (fSoftc.chPtrLock)
         IOLockUnlock(fSoftc.chPtrLock);
+    return wr;
 }
 
 /*
@@ -2159,6 +2687,11 @@ ItlMw8897::hwScan(bool full)
      * makes. See the channel loop below.
      */
     (void)full;
+    /* No scan while the chip is being re-initialised or was left down. The
+     * resume init's own scan sets resumeInitActive and is allowed. */
+    if ((fSoftc.resumeReinit && !fSoftc.resumeInitActive) ||
+        fSoftc.radioDegraded)
+        return false;
     const UInt64 scanT0 = mwAbsMs();
     fSoftc.scanCount++;
     fSoftc.scanSeenCount = 0;
@@ -2631,19 +3164,16 @@ ItlMw8897::hwScan(bool full)
  *
  * The full re-arm rewrites all 32 descriptors, including any the firmware is
  * currently filling; when the stall repeats during a download that is more
- * than it is worth. The read pointer is set EQUAL to the firmware's write
- * pointer (the ring is empty and every slot is writable again).
- *
- * "One slot behind" was tried on 2026-10-31 18:20 and is wrong for this
- * firmware: with rd == wr-1 the ring re-armed roughly once a second for minutes
- * and the write pointer crawled (0x2, 0x4, 0x6, 0x11 ...) - i.e. the firmware
- * read that as "full" and stopped. Equal is the state a healthy ring sits in
- * between frames, and it is what the pre-watchdog builds ran at successfully.
+ * than it is worth. Empty in the 8897 phase encoding is rd = wr ^ 0x400, not
+ * rd = wr: the host pointer carries the opposite rollover bit from the
+ * firmware's write pointer. "One slot behind" was tried on 2026-10-31 18:20
+ * and made the firmware stop; that was a different (invalid) encoding, not
+ * the upstream phase relationship.
  */
 void
 ItlMw8897::mwRxNudge()
 {
-    fSoftc.rxRd = fSoftc.rxWr;
+    fSoftc.rxRd = (fSoftc.rxWr ^ MW8897_RX_WRAP_BIT) & MW8897_RX_PTR_MASK;
     fSoftc.rxWrLast = fSoftc.rxWr;
     hwPublishPtrs();
 
@@ -2682,15 +3212,16 @@ ItlMw8897::mwRxResync()
     __sync_synchronize();
 
     /*
-     * Read pointer equal to the firmware's write pointer: the ring is empty and
-     * every slot is writable. "One behind" was tried on 2026-10-31 18:20 and
-     * made the firmware stop (see mwRxNudge); equal is the state a healthy ring
-     * sits in between frames.
+     * Empty in the 8897 phase encoding: rd = wr ^ rollover bit. The host
+     * pointer must carry the opposite wrap bit from the firmware's write
+     * pointer, exactly as mwifiex's initial 0x400/0x000 pair does.
+     * "One behind" was tried on 2026-10-31 18:20 and made the firmware stop;
+     * that was a different invalid encoding (see mwRxNudge).
      */
     if (fSoftc.rxRingMap != NULL)
         fSoftc.rxRingMap->writeBytes(0, ring,
             MW8897_MAX_TXRX_BD * MW8897_TXRX_BD_SIZE);
-    fSoftc.rxRd = fSoftc.rxWr;
+    fSoftc.rxRd = (fSoftc.rxWr ^ MW8897_RX_WRAP_BIT) & MW8897_RX_PTR_MASK;
     fSoftc.rxWrLast = fSoftc.rxWr;
     hwPublishPtrs();
 
@@ -2945,8 +3476,13 @@ static const UInt32 kMwMemProbeAddr[16] = {
 #define MW_MEMPROBE_CMD_MS    150u   /* one MEM_ACCESS command                */
 #define MW_MEMPROBE_MAX_FAIL  4u     /* stop before the channel looks dead    */
 
+/*
+ * One 0x0086 GET, counted nowhere: mwMemRead() wraps it for the 16-word probe
+ * and the chunked scan counts its own reads, so the two instruments do not
+ * pollute each other's counters in ioreg.
+ */
 bool
-ItlMw8897::mwMemRead(UInt32 addr, UInt32 *val)
+ItlMw8897::mwMemReadEx(UInt32 addr, UInt32 *val)
 {
     if (val != NULL)
         *val = 0xFFFFFFFFu;
@@ -2965,25 +3501,31 @@ ItlMw8897::mwMemRead(UInt32 addr, UInt32 *val)
     UInt8 *resp = NULL;
     UInt16 size = 0, result = 0;
     if (!hwSendCommand(HOSTCMD_MEM_ACCESS, 0, sizeof(body), body,
-                       MW_MEMPROBE_CMD_MS, &resp, &size, &result)) {
-        /*
-         * A diagnostic must never latch the radio. hwSendCommand counts a
-         * failure towards the three-in-a-row threshold that sets
-         * radioDegraded - and a latched radio would also block the recovery
-         * this probe exists to inform. Same treatment as mwRefreshRssi().
-         */
-        fSoftc.cmdTimeouts = 0;
-        fSoftc.memProbeFail++;
+                       MW_MEMPROBE_CMD_MS, &resp, &size, &result))
         return false;
-    }
-    if (resp == NULL || size < sizeof(body) || result != 0) {
-        fSoftc.memProbeFail++;
+    if (resp == NULL || size < sizeof(body) || result != 0)
         return false;
-    }
     if (val != NULL)
         *val = *(UInt32 *)(resp + 8);
-    fSoftc.memProbeOk++;
     return true;
+}
+
+bool
+ItlMw8897::mwMemRead(UInt32 addr, UInt32 *val)
+{
+    if (mwMemReadEx(addr, val)) {
+        fSoftc.memProbeOk++;
+        return true;
+    }
+    /*
+     * A diagnostic must never latch the radio. hwSendCommand counts a
+     * failure towards the three-in-a-row threshold that sets radioDegraded -
+     * and a latched radio would also block the recovery this probe exists to
+     * inform. Same treatment as mwRefreshRssi().
+     */
+    fSoftc.cmdTimeouts = 0;
+    fSoftc.memProbeFail++;
+    return false;
 }
 
 void
@@ -3024,6 +3566,1441 @@ ItlMw8897::mwMemProbe(const char *why, bool force)
           fSoftc.memVal[3]);
     mwTrace("mem probe");
 }
+
+/*
+ * Chunked ITCM scan (2026-11-20): the read-only instrument the wedge needs.
+ *
+ * The 16-word probe above answers "can the command CPU still read ITCM?". It
+ * cannot answer "what changed", because its addresses were picked for being
+ * stable. This walks the whole 64 KB the healthy dump covers, 64 words (256 B)
+ * per chunk, reduces each chunk to a CRC and keeps the words themselves, so a
+ * chunk that changed can be reported address by address.
+ *
+ * Why a recent reference and not the healthy dump file: two healthy dumps 21
+ * minutes apart already differ in 0/256 words on the code pages but 163-227/256
+ * on the stack pages (artifacts/fwdump/fwdump-1-222204.bin vs
+ * fwdump-1-224314.bin). Comparing against an old image would report the stack,
+ * not the wedge. So each chunk carries memScanStable[c] = passes in a row
+ * without a change, and a capture pass only re-reads the chunks above
+ * memscan_stable. That makes the question sharp: "which word had been stable
+ * for N passes and changed in the pass after RX died?"
+ *
+ * Bounds (AGENTS.md rule 11): one chunk per service tick, MW_MEMSCAN_SLICE_MS
+ * per tick, 4 consecutive read failures abort, one pass per memscan_period, at
+ * most 8 capture passes per boot (the freeze ring's own limit), and a capture
+ * stops at memscan_capture ms. Nothing here writes firmware memory.
+ */
+static inline UInt32
+mwMemScanSeed(UInt32 chunk)
+{
+    return 0x811C9DC5u ^ chunk;
+}
+
+static inline UInt32
+mwMemScanMix(UInt32 crc, UInt32 word)
+{
+    return (crc * 33u) ^ word;
+}
+
+/*
+ * Read one chunk, compare it with the stored reference, log the word-level
+ * difference and roll the reference forward.
+ *
+ * flags: 1 = may log the diff (up to memscan_dump chunks per pass), 2 = record
+ * the first candidate's words for ioreg.
+ * Return: 1 = complete, 0 = gave up (chip gate or repeated read failures),
+ *        -1 = the caller's wall-clock budget ran out mid-chunk.
+ */
+int
+ItlMw8897::mwMemScanChunk(UInt32 chunk, UInt64 t0, UInt64 budgetMs,
+                          UInt32 flags, UInt32 *diffWords)
+{
+    UInt32 cur[MW_MEMSCAN_CHUNK_WORDS];
+    const UInt32 base = chunk * MW_MEMSCAN_CHUNK_WORDS;
+    UInt32 crc = mwMemScanSeed(chunk);
+    UInt32 fails = 0;
+    UInt32 i = 0;
+
+    if (diffWords != NULL)
+        *diffWords = 0;
+    while (i < MW_MEMSCAN_CHUNK_WORDS) {
+        if (budgetMs != 0 && (mwAbsMs() - t0) >= budgetMs)
+            return -1;
+        if (fSoftc.cmdInFlight || fSoftc.radioDegraded)
+            return 0;
+        UInt32 val = 0;
+        if (!mwMemReadEx(fSoftc.memScanBase + (base + i) * 4u, &val)) {
+            fSoftc.cmdTimeouts = 0;         /* a diagnostic never latches */
+            fSoftc.memScanFail++;
+            if (++fails >= MW_MEMSCAN_MAX_FAIL)
+                return 0;
+            IOSleep(1);
+            /* Same word again: skipping it would look like a change. */
+            continue;
+        }
+        fails = 0;
+        fSoftc.memScanOk++;
+        fSoftc.memScanWords++;
+        cur[i] = val;
+        crc = mwMemScanMix(crc, val);
+        i++;
+    }
+
+    UInt32 diffs = 0;
+    if (fSoftc.memScanPass != 0 && crc != fSoftc.memScanCrc[chunk]) {
+        for (UInt32 k = 0; k < MW_MEMSCAN_CHUNK_WORDS; k++) {
+            if (cur[k] != fSoftc.memScanRef[base + k])
+                diffs++;
+        }
+    }
+    if (diffWords != NULL)
+        *diffWords = diffs;
+
+    const UInt32 stable = fSoftc.memScanStable[chunk];
+    const bool interesting = (stable >= fSoftc.memScanStableMin);
+    if (diffs != 0) {
+        /*
+         * Recording (capture) is independent of the stability filter: an
+         * unfiltered capture still has to publish something, otherwise a boot
+         * with only one completed pass reports "cand=0" and the reader cannot
+         * tell "nothing moved" from "nothing was compared". The most stable
+         * changing chunk wins; the periodic pass never records (flags has no
+         * bit 2).
+         */
+        if ((flags & 2u) != 0 &&
+            (fSoftc.memScanCandChunk == 0xFFFFFFFFu ||
+             stable > fSoftc.memScanCandStable)) {
+            for (UInt32 k = 0; k < MW_MEMSCAN_CHUNK_WORDS; k++) {
+                fSoftc.memScanCandBase[k] = fSoftc.memScanRef[base + k];
+                fSoftc.memScanCandVal[k] = cur[k];
+            }
+            fSoftc.memScanCandChunk = chunk;
+            fSoftc.memScanCandStable = stable;
+        }
+        /*
+         * Logging stays filtered: printing the stack pages every pass is the
+         * noise the stability counter exists to remove.
+         */
+        if ((flags & 1u) != 0 && interesting &&
+            fSoftc.memScanLogged < fSoftc.memScanDump) {
+            UInt32 shown = 0;
+            fSoftc.memScanLogged++;
+            MWLOG("memscan: chunk 0x%05x changed after %u stable passes "
+                  "(diffs=%u of %u)",
+                  (unsigned)(fSoftc.memScanBase + base * 4u),
+                  (unsigned)stable, (unsigned)diffs,
+                  (unsigned)MW_MEMSCAN_CHUNK_WORDS);
+            for (UInt32 k = 0; k < MW_MEMSCAN_CHUNK_WORDS &&
+                               shown < MW_MEMSCAN_LOG_WORDS; k++) {
+                if (cur[k] == fSoftc.memScanRef[base + k])
+                    continue;
+                MWLOG("memscan:   0x%05x 0x%08x -> 0x%08x",
+                      (unsigned)(fSoftc.memScanBase + (base + k) * 4u),
+                      fSoftc.memScanRef[base + k], cur[k]);
+                shown++;
+            }
+            if (diffs > shown)
+                MWLOG("memscan:   ... %u more changed words in this chunk",
+                      (unsigned)(diffs - shown));
+        }
+    }
+
+    for (UInt32 k = 0; k < MW_MEMSCAN_CHUNK_WORDS; k++)
+        fSoftc.memScanRef[base + k] = cur[k];
+    fSoftc.memScanCrc[chunk] = crc;
+    if (fSoftc.memScanPass == 0 || diffs != 0) {
+        fSoftc.memScanStable[chunk] = 0;
+    } else if (fSoftc.memScanStable[chunk] < 0xFFFFu) {
+        fSoftc.memScanStable[chunk]++;
+    }
+    return 1;
+}
+
+/*
+ * Paced pass: one chunk per service tick, and only while the link is quiet.
+ *
+ * The idle gate is the point. A chunk blocks this thread for the duration of 64
+ * commands, and the RX drain shares this thread; gating on rxIdleTicks > 25
+ * (~0.5 s without a frame) means a link that carries data is never slowed by
+ * the instrument, while a link that has stopped delivering is exactly when it
+ * runs. The scan pauses, it does not queue up: the next tick re-checks the gate.
+ */
+void
+ItlMw8897::mwMemScanTick()
+{
+    if (fSoftc.memScanOn == 0 || fSoftc.radioDegraded)
+        return;
+    if (fSoftc.memScanBaseBad != 0)
+        return;                            /* window base unreadable */
+    /*
+     * Checked on entry, not only after a good chunk: the failure path returns
+     * before the old check, so a region that answers for a while and then
+     * errors never tripped it (measured 2026-11-22 00:52: 471 failures on
+     * 0x04000000 without the scan ever disabling itself).
+     */
+    if ((fSoftc.memScanFail - fSoftc.memScanPassFails) >
+        MW_MEMSCAN_PASS_FAIL_MAX) {
+        fSoftc.memScanBaseBad = 1;
+        MWLOG("memscan: %u read failures on base 0x%08x - scan disabled",
+              (unsigned)(fSoftc.memScanFail - fSoftc.memScanPassFails),
+              fSoftc.memScanBase);
+        return;
+    }
+    if (fSoftc.memScanPauseUntil != 0) {   /* mid-pass gap between windows */
+        if (mwAbsMs() < fSoftc.memScanPauseUntil)
+            return;
+        fSoftc.memScanPauseUntil = 0;
+    }
+    if (fSoftc.assocAid == 0 || fSoftc.enabled == 0 || fSoftc.cmdInFlight ||
+        fSoftc.joinPending || fSoftc.assocPending)
+        return;
+    if (fSoftc.memScanChunk == 0 && fSoftc.memScanStartMs == 0 &&
+        mwAbsMs() < fSoftc.memScanNextMs)
+        return;                            /* pacing between passes */
+    if (fSoftc.rxIdleTicks <= 25)
+        return;                            /* real traffic first */
+
+    if (fSoftc.memScanChunk == 0 && fSoftc.memScanStartMs == 0) {
+        /*
+         * Smoke-test the window base once before committing to 16k reads.
+         *
+         * memscan_base selects which 64 KB window the scan walks (ITCM by
+         * default, a DRAM region for the 2026-11-21 experiment). A wrong base
+         * would otherwise mean a whole pass of failures against whatever is
+         * unmapped there, and on this part a bad read can cost the firmware
+         * its command CPU. One read decides, and a failure disables the scan
+         * for the rest of the boot instead of retrying forever.
+         */
+        if (fSoftc.memScanBase != MW_MEMSCAN_BASE) {
+            UInt32 probe = 0;
+            if (!mwMemReadEx(fSoftc.memScanBase, &probe)) {
+                fSoftc.memScanBaseBad = 1;
+                MWLOG("memscan: base 0x%08x not readable, scan disabled for "
+                      "this boot", fSoftc.memScanBase);
+                return;
+            }
+            MWLOG("memscan: base 0x%08x readable, first word 0x%08x",
+                  fSoftc.memScanBase, probe);
+        }
+        fSoftc.memScanStartMs = mwAbsMs();
+        fSoftc.memScanChanged = 0;
+        fSoftc.memScanLogged = 0;
+        fSoftc.memScanPassFails = fSoftc.memScanFail;
+        /*
+         * memScanCandChunk is deliberately NOT cleared here: only a capture
+         * pass writes it, and the 2 s publisher may not have seen the previous
+         * one yet. Losing the wedge answer to a pass boundary would be silly.
+         */
+    }
+
+    UInt32 diffs = 0;
+    const int rc = mwMemScanChunk(fSoftc.memScanChunk, mwAbsMs(),
+                                  MW_MEMSCAN_SLICE_MS, 1u, &diffs);
+    if (rc != 1) {
+        /*
+         * A slice that runs out mid-chunk means the next tick re-reads this
+         * chunk from word 0. Counting it is what makes that visible: 2026-11-21
+         * the counter was absent and `words` grew while `pass` stayed 0.
+         */
+        if (rc < 0)
+            fSoftc.memScanStalls++;
+        return;
+    }
+    if (diffs != 0)
+        fSoftc.memScanChanged++;
+    fSoftc.memScanChunk++;
+    /*
+     * Damage control for a region that answers for a while and then stops
+     * (measured 2026-11-21 on 0x04000000: reads were fine up to ~8192 words,
+     * then every 0x0086 timed out and the ITCM probe failed too). One pass of
+     * blind retries is what kills the command CPU, so a pass that accumulates
+     * more than MW_MEMSCAN_PASS_FAIL_MAX failures is abandoned and the scan
+     * disabled for the boot.
+     */
+    if (fSoftc.memScanGapMs != 0 && fSoftc.memScanWindow != 0 &&
+        fSoftc.memScanChunk < fSoftc.memScanChunks &&
+        (fSoftc.memScanChunk % (fSoftc.memScanWindow /
+                                MW_MEMSCAN_CHUNK_WORDS)) == 0) {
+        fSoftc.memScanPauseUntil = mwAbsMs() + (UInt64)fSoftc.memScanGapMs;
+    }
+    if (fSoftc.memScanChunk >= fSoftc.memScanChunks)
+        mwMemScanPassDone();
+}
+
+void
+ItlMw8897::mwMemScanPassDone()
+{
+    UInt32 stableN = 0;
+    for (UInt32 c = 0; c < fSoftc.memScanChunks; c++) {
+        if (fSoftc.memScanStable[c] >= fSoftc.memScanStableMin)
+            stableN++;
+    }
+    fSoftc.memScanPass++;
+    fSoftc.memScanPassMs = mwAbsMs() - fSoftc.memScanStartMs;
+    fSoftc.memScanStableN = stableN;
+    fSoftc.memScanChunk = 0;
+    fSoftc.memScanStartMs = 0;
+    fSoftc.memScanNextMs = mwAbsMs() + (UInt64)fSoftc.memScanPeriodMs;
+    /*
+     * Link power state once per pass (2026-11-21). The bring-up survey alone
+     * cannot answer whether macOS turns ASPM/L1.1/L1.2 on later; mwAspmSurvey
+     * logs only transitions, so this is a time series at memscan_period.
+     */
+    mwAspmSurvey("memscan");
+    MWLOG("memscan: pass #%u (base 0x%08x) done in %u ms, %u/%u chunks changed, "
+          "%u stable>=%u, words=%u ok=%u fail=%u",
+          (unsigned)fSoftc.memScanPass, fSoftc.memScanBase,
+          (unsigned)fSoftc.memScanPassMs,
+          (unsigned)fSoftc.memScanChanged, (unsigned)fSoftc.memScanChunks,
+          (unsigned)stableN, (unsigned)fSoftc.memScanStableMin,
+          (unsigned)fSoftc.memScanWords, (unsigned)fSoftc.memScanOk,
+          (unsigned)fSoftc.memScanFail);
+    mwTrace("memscan pass");
+}
+
+/*
+ * Capture pass at a declared loss (or any diagnostic capture): re-read only the
+ * chunks that had been quiet, and report the ones that moved.
+ *
+ * This runs before the rebuild touches the command channel, so it is the last
+ * view of the firmware state that killed RX. It is bounded by memscan_capture
+ * ms and by the read retry cap; on a wedged chip a command can cost its full
+ * timeout, so an incomplete pass is expected and is reported as such rather
+ * than silently looking like "nothing changed".
+ */
+void
+ItlMw8897::mwMemScanCapture(const char *why)
+{
+    if (fSoftc.memScanOn == 0 || fSoftc.radioDegraded ||
+        fSoftc.memScanBaseBad != 0)
+        return;
+    if (fSoftc.memScanPass == 0) {
+        MWLOG("memscan: capture (%s) skipped - no completed pass to compare",
+              (why != NULL) ? why : "?");
+        return;
+    }
+    /*
+     * Capped at the freeze ring's own limit (8 per boot, gFrz.seq >= 8): a
+     * capture costs up to memscan_capture ms, so the instrument must never be
+     * able to run longer than the recovery it precedes.
+     */
+    if (fSoftc.memScanCaptureN >= 8)
+        return;
+    if (fSoftc.assocAid == 0 || fSoftc.enabled == 0)
+        return;
+
+    /*
+     * A command may be in flight (the RSSI poll shares this channel). Wait for
+     * it, bounded: starting mid-command would read four failures and abort.
+     */
+    for (UInt32 wait = 0; wait < 20 && fSoftc.cmdInFlight; wait++)
+        IOSleep(1);
+    if (fSoftc.cmdInFlight)
+        return;
+
+    fSoftc.memScanCaptureN++;
+    fSoftc.memScanCand = 0;
+    fSoftc.memScanCandChunk = 0xFFFFFFFFu;
+    fSoftc.memScanLogged = 0;
+
+    /*
+     * Which chunks to re-read.
+     *
+     * The stable filter is what makes the answer sharp, but it must never be
+     * able to return "nothing" when there IS a reference: measured 2026-11-21
+     * 13:18, the first real stall produced
+     *   capture (...) scanned=0/0 cand=0 skipped=256
+     * because only one pass had completed and every chunk's stable counter was
+     * still 0. The instrument was blind at the exact moment it was built for.
+     * So: use the stable subset when it is non-empty, otherwise scan every
+     * chunk and say so (the report carries stable= values, so the reader can
+     * tell a filtered capture from an unfiltered one).
+     */
+    UInt32 qualify = 0;
+    for (UInt32 q = 0; q < fSoftc.memScanChunks; q++) {
+        if (fSoftc.memScanStable[q] >= fSoftc.memScanStableMin)
+            qualify++;
+    }
+    const bool scanAll = (qualify == 0);
+
+    const UInt64 t0 = mwAbsMs();
+    const UInt64 budget = (UInt64)fSoftc.memScanCaptureMs;
+    const UInt32 fail0 = fSoftc.memScanFail;
+    UInt32 scanned = 0, cand = 0, skipped = 0, gaveUp = 0;
+    int partial = 0;
+
+    UInt32 c = 0;
+    while (c < fSoftc.memScanChunks) {
+        if (!scanAll && fSoftc.memScanStable[c] < fSoftc.memScanStableMin) {
+            skipped++;
+            c++;
+            continue;
+        }
+        UInt32 diffs = 0;
+        const int rc = mwMemScanChunk(c, t0, budget, 3u, &diffs);
+        if (rc < 0) {
+            partial = 1;                   /* wall budget exhausted */
+            break;
+        }
+        if (rc == 0) {
+            /*
+             * A command from another thread (join/assoc/restart) held the
+             * channel, or the read kept failing. Retry the same chunk twice
+             * with a gap; give up on the third so a dead chip cannot turn the
+             * capture into the wedge.
+             */
+            if (++gaveUp >= 3) {
+                partial = 2;
+                break;
+            }
+            IOSleep(5);
+            continue;
+        }
+        gaveUp = 0;
+        scanned++;
+        if (diffs != 0)
+            cand++;
+        c++;
+    }
+    fSoftc.memScanCand = cand;
+    MWLOG("memscan: capture (%s) scanned=%u/%u cand=%u skipped=%u filtered=%d "
+          "partial=%d fails=%u elapsed=%u ms budget=%u ms",
+          (why != NULL) ? why : "?", (unsigned)scanned,
+          (unsigned)(scanAll ? fSoftc.memScanChunks
+                             : fSoftc.memScanChunks - skipped),
+          (unsigned)cand, (unsigned)skipped, scanAll ? 0 : 1, partial,
+          (unsigned)(fSoftc.memScanFail - fail0), (unsigned)(mwAbsMs() - t0),
+          (unsigned)fSoftc.memScanCaptureMs);
+    if (scanned == 0)
+        MWLOG("memscan: capture (%s) read no chunk - not evidence of silence",
+              (why != NULL) ? why : "?");
+    mwTrace("memscan capture");
+}
+
+/*
+ * PCIe link power state survey (2026-11-20): read-only, logged at bring-up and
+ * at every capture.
+ *
+ * Why it exists: the 88W8897 is famous for dying after minutes-to-hours of
+ * normal traffic, and every investigation that ever named a mechanism named
+ * PCIe link power management - kernel bug 109681 pinned it on ASPM L1 / L1.1 /
+ * L1.2, and linux-surface's fix list is per Surface model (Surface 3 "L1 and
+ * all substates", SP3 "L1.1+L1.2", SP5 and Surface Book 2 "L1.2"). Our own
+ * 2026-10-30 attempt only cleared the classic ASPM enable bits in Link
+ * Control, which is NOT where L1 substates live: those are an extended
+ * capability (ID 0x001E) with its own control word. Before anything is
+ * disabled the state has to be observable - and observable AT THE WEDGE,
+ * which is why mwFreezeCapture calls this too.
+ *
+ * Everything here is config-space reads. Nothing writes, nothing touches BAR2.
+ */
+/*
+ * Config-space offsets used by the survey (no dependency on SDK spellings).
+ * The names match the ones mwPciPmCap() already uses further down, and there is
+ * exactly one definition of each.
+ */
+#define MW_PCI_STATUS_REG  0x06    /* Status: bit 4 = capability list present */
+#define MW_PCI_CAP_PTR     0x34    /* Capabilities Pointer                   */
+
+static UInt8
+mwPciExpCapOffset(IOPCIDevice *dev)
+{
+    if (dev == NULL)
+        return 0;
+    /*
+     * The casts are not cosmetic: IOPCIDevice declares both a UInt8 (standard
+     * config space) and an IOByteCount (extended) overload of every accessor,
+     * and an unsigned-int argument would be ambiguous between them.
+     */
+    if ((dev->configRead16((UInt8)MW_PCI_STATUS_REG) & 0x0010) == 0)
+        return 0;
+    UInt8 off = (UInt8)(dev->configRead8((UInt8)MW_PCI_CAP_PTR) & 0xFCu);
+    for (UInt32 i = 0; i < 48 && off >= 0x40; i++) {
+        const UInt8 id = dev->configRead8(off);
+        if (id == 0x10)                 /* PCI_CAP_ID_EXP */
+            return off;
+        off = (UInt8)(dev->configRead8((UInt8)(off + 1u)) & 0xFCu);
+    }
+    return 0;
+}
+
+/*
+ * Extended-capability walk. IOPCIDevice only exposes the first 256 bytes
+ * through the UInt8 overloads; the IOByteCount overloads forward to
+ * extendedConfigRead32() and reach the rest (this is the only way to see the
+ * L1SS control word). A platform that cannot serve extended config returns 0
+ * or all-ones, which is treated as "capability absent" rather than guessed at.
+ */
+static UInt32
+mwPciExtCapOffset(IOPCIDevice *dev, UInt16 id)
+{
+    if (dev == NULL)
+        return 0;
+    /*
+     * extendedConfigRead32() is the only accessor that reaches past 0xFF:
+     * configRead32(UInt8) is the standard-space accessor. Calling the
+     * extended one by name avoids the overload resolution trap between the
+     * UInt8 and IOByteCount forms of configRead32().
+     */
+    UInt32 off = 0x100;
+    UInt32 hdr = dev->extendedConfigRead32((IOByteCount)off);
+    for (UInt32 i = 0; i < 32; i++) {
+        if (hdr == 0 || hdr == 0xFFFFFFFFu)
+            return 0;
+        if ((hdr & 0xFFFFu) == id)
+            return off;
+        off = (hdr >> 20) & 0xFFCu;
+        if (off < 0x100)
+            return 0;
+        hdr = dev->extendedConfigRead32((IOByteCount)off);
+    }
+    return 0;
+}
+
+void
+ItlMw8897::mwAspmSurvey(const char *why)
+{
+    if (fSoftc.aspmSurveyOff != 0 || fSoftc.dev == NULL)
+        return;
+    fSoftc.aspmSurveyN++;
+
+    /*
+     * The card, then up to two upstream PCI devices. That covers the pair the
+     * mwifiex D3cold quirk has to power-cycle together (card + bridge); more
+     * levels would only repeat the root port.
+     */
+    IOPCIDevice *nodes[3];
+    UInt32 nodeN = 0;
+    nodes[nodeN++] = fSoftc.dev;
+    IORegistryEntry *p = fSoftc.dev->getParentEntry(gIOServicePlane);
+    while (p != NULL && nodeN < 3) {
+        if (OSDynamicCast(IOPCIDevice, p) != NULL)
+            nodes[nodeN++] = (IOPCIDevice *)p;
+        p = p->getParentEntry(gIOServicePlane);
+    }
+
+    /*
+     * Read first, log afterwards: the decision to log depends on the whole set
+     * (device + parent), and the point of the surviving lines is a time series
+     * of CHANGES. From 2026-11-21 the survey also runs once per ITCM pass, so a
+     * line per pass would be the same numbers 240 times a night; ioreg already
+     * carries the current value, so only a transition needs a line.
+     */
+    UInt32 vLnkCap[3] = {0, 0, 0}, vLnkSta[3] = {0, 0, 0};
+    UInt32 vDevCap2[3] = {0, 0, 0}, vL1ssCap[3] = {0, 0, 0};
+    UInt32 vL1ssCtl[3] = {0, 0, 0}, vL1ssOn[3] = {0, 0, 0};
+    UInt16 vLnkCtl[3] = {0, 0, 0}, vLnkCtl2[3] = {0, 0, 0};
+
+    for (UInt32 n = 0; n < nodeN; n++) {
+        IOPCIDevice *d = nodes[n];
+        const UInt8 cap = mwPciExpCapOffset(d);
+        UInt32 lnkCap = 0, lnkSta = 0, devCap2 = 0;
+        UInt16 lnkCtl = 0, lnkCtl2 = 0;
+        if (cap != 0 && cap <= 0xE0u) {  /* keep every read inside 0..0xFF */
+            lnkCap  = d->configRead32((UInt8)(cap + 0x0Cu));
+            lnkCtl  = d->configRead16((UInt8)(cap + 0x10u));
+            lnkSta  = d->configRead16((UInt8)(cap + 0x12u));
+            lnkCtl2 = d->configRead16((UInt8)(cap + 0x20u));
+            devCap2 = d->configRead32((UInt8)(cap + 0x24u));
+        }
+        const UInt32 l1ssOff = mwPciExtCapOffset(d, 0x001Eu);
+        UInt32 l1ssCap = 0xFFFFFFFFu, l1ssCtl = 0xFFFFFFFFu;
+        if (l1ssOff != 0) {
+            l1ssCap = d->extendedConfigRead32((IOByteCount)(l1ssOff + 0x04u));
+            l1ssCtl = d->extendedConfigRead32((IOByteCount)(l1ssOff + 0x08u));
+        }
+        vLnkCap[n] = lnkCap; vLnkSta[n] = lnkSta; vDevCap2[n] = devCap2;
+        vLnkCtl[n] = lnkCtl; vLnkCtl2[n] = lnkCtl2;
+        vL1ssCap[n] = l1ssCap; vL1ssCtl[n] = l1ssCtl;
+        vL1ssOn[n] = (l1ssOff != 0) ? 1u : 0u;
+        if (n == 0) {
+            fSoftc.aspmDevLnkCap  = lnkCap;
+            fSoftc.aspmDevLnkCtl  = lnkCtl;
+            fSoftc.aspmDevLnkSta  = lnkSta;
+            fSoftc.aspmDevLnkCtl2 = lnkCtl2;
+            fSoftc.aspmDevCap2    = devCap2;
+            fSoftc.aspmL1ssCap    = l1ssCap;
+            fSoftc.aspmL1ssCtl    = l1ssCtl;
+        } else if (n == 1) {
+            fSoftc.aspmParentLnkCtl  = lnkCtl;
+            fSoftc.aspmParentL1ssCtl = l1ssCtl;
+        }
+    }
+    /*
+     * Only the four values that decide the mechanism take part in the hash; the
+     * rest (link status, DevCap2) are informational and change on their own.
+     */
+    const UInt32 hash = vLnkCtl[0]
+                      ^ (vL1ssCtl[0] * 31u)
+                      ^ (vL1ssOn[0] * 131u)
+                      ^ ((UInt32)vLnkCtl[1] << 16)
+                      ^ (vL1ssCtl[1] * 7u)
+                      ^ (vL1ssOn[1] * 8191u);
+    if (hash == fSoftc.aspmLastHash && fSoftc.aspmSurveyN > 1)
+        return;                         /* steady state: ioreg already has it */
+    fSoftc.aspmLastHash = hash;
+
+    for (UInt32 n = 0; n < nodeN; n++) {
+        /*
+         * aspm= is Link Control bits 1:0 (0 = disabled, 1 = L0s, 2 = L1,
+         * 3 = L0s|L1); l1ss= says whether the L1 substates capability exists at
+         * all, ctl is its control word (bit0 PCIPM-L1.2, bit1 ASPM-L1.1,
+         * bit2 ASPM-L1.2).
+         */
+        MWLOG("aspm: %s node%u %s lnkcap=0x%08x lnkctl=0x%04x aspm=%u "
+              "lnksta=0x%04x lnkctl2=0x%04x devcap2=0x%08x l1ss=%s "
+              "cap=0x%08x ctl=0x%08x",
+              (why != NULL) ? why : "?", (unsigned)n,
+              (n == 0) ? "wifi" : "parent", vLnkCap[n], (unsigned)vLnkCtl[n],
+              (unsigned)(vLnkCtl[n] & 0x3u), (unsigned)vLnkSta[n],
+              (unsigned)vLnkCtl2[n], vDevCap2[n], vL1ssOn[n] ? "yes" : "no",
+              vL1ssCap[n], vL1ssCtl[n]);
+    }
+    mwTrace("aspm survey");
+}
+
+/*
+ * System sleep, upstream order (mwifiex pcie.c mwifiex_pcie_suspend/resume).
+ *
+ * Upstream masks the host interrupt in _suspend and re-enables it in _resume;
+ * that alone is enough there because Linux keeps the device powered in D3hot.
+ * On this platform the rail is cut while asleep (hibernatemode=25 works, and
+ * the DSDT's PRWF really switches the pins), so resume finds a boot ROM with no
+ * firmware: SCRATCH_3 is no longer the ready cookie, the BAR is back to 0 and
+ * the RX/TX rings are gone. Resume therefore re-runs the bring-up sequence:
+ * restore the BAR if enumeration lost it, re-map, re-download the firmware,
+ * re-issue MAC_CONTROL and re-publish the ring pointers. Without this the
+ * interface comes back up and then never receives a frame.
+ */
+void
+ItlMw8897::hwSuspendPrep()
+{
+    /*
+     * P7 Host Sleep is opt-in twice: hs=1 builds the command path and hs_suspend=1
+     * lets the suspend callback use it. Keeping the second key separate means a
+     * later hs=1 experiment cannot silently change the verified S4 path.
+     */
+    if (fSoftc.hsOn && fSoftc.hsSuspendOn && !fSoftc.resumeReinit)
+        (void)mwHsEnable();
+    /*
+     * Quiet the device before the hibernation image is written.
+     *
+     * The interface stays up on purpose: 2026-10-31 showed that disabling the
+     * adapter on a power-state cycle leaves en4 down for the rest of the boot,
+     * and that path is indistinguishable from this one. What must stop is the
+     * device's own bus activity - the firmware reads the RX ring out of host
+     * memory continuously, and those reads crossing the image are exactly the
+     * state a restore cannot reconstruct.
+     */
+    hwWrite(MW8897_HOST_INT_MASK, 0);
+    /*
+     * Give an in-flight HostCmd time to retire. Bounded: a wedged command must
+     * not hold sleep hostage, and the chip is about to be reset anyway.
+     */
+    for (UInt32 i = 0; i < 20 && fSoftc.cmdInFlight != 0; i++)
+        IOSleep(10);
+    /* Bus mastering off: no firmware DMA may cross the image. The BAR stays
+     * programmed; the resume path re-enables both switches. */
+    fSoftc.dev->setBusMasterEnable(false);
+    fSoftc.dev->setMemoryEnable(false);
+    MWLOG("pm: suspend prep (int mask 0, bus master off, inflight=%u rxWr=0x%x txWr=0x%x)",
+          (unsigned)fSoftc.cmdInFlight, fSoftc.rxWr, fSoftc.txWr);
+}
+
+bool
+ItlMw8897::hwResumeInit()
+{
+    /*
+     * Nothing but a flag.
+     *
+     * This callback runs during the S4 image restore, before the platform has
+     * finished bringing the link back, and setPowerState() gives the system a
+     * 5 s acknowledge window. Any register access here can either stall (the
+     * device is not ready yet) or overrun that window, and the machine then
+     * hangs on the progress bar - measured twice on 2026-11-22 (full download
+     * in the callback at 22:32, and a 2 s SCRATCH_3 poll plus BAR restore at
+     * 22:46); the same machine resumes normally with the driver removed.
+     * Upstream's mwifiex_pcie_resume() likewise only re-enables host interrupts
+     * and leaves re-initialisation to a work item, so the whole sequence runs on
+     * the service thread instead (see the resumeReinit block in the tick).
+     */
+    fSoftc.resumeAtMs = (UInt32)mwAbsMs();
+    fSoftc.resumeTries = 0;
+    fSoftc.resumeReinit = 1;
+    MWLOG("pm: resume queued for the service thread (grace 5 s)");
+    return true;
+}
+
+/*
+ * Raw physical dword access for the GPIO rail.
+ *
+ * The DSDT reaches these registers through an OperationRegion it builds on the
+ * fly (SGOV: OperationRegion (PDW0, SystemMemory, SBRG + ..., 4)), so they are
+ * plain MMIO. A kext cannot evaluate ACPI methods, so the same two windows are
+ * mapped here. Both live in PCH MMIO space, where a wrong address reads
+ * 0xFFFFFFFF instead of faulting, and mwGpioProbe() refuses to arm the write
+ * path unless SBRG lands inside the window the DSDT itself declares for the
+ * chipset (Device PRRE, PNP0C02 "PCHRESV": 0xFD000000 + 0xAC0000, plus
+ * 0xFDAD0000 and 0xFDB00000).
+ */
+static bool
+mwPhysRead32(UInt64 pa, UInt32 *out)
+{
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)(pa & ~0xFFFull), 0x1000, kIODirectionNone);
+    if (md == NULL)
+        return false;
+    bool ok = false;
+    IOMemoryMap *m = md->map();
+    if (m != NULL) {
+        *out = *(volatile UInt32 *)((UInt8 *)m->getVirtualAddress() +
+                                    (pa & 0xFFFull));
+        ok = true;
+        m->release();
+    }
+    md->release();
+    return ok;
+}
+
+static bool
+mwPhysWrite32(UInt64 pa, UInt32 val)
+{
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)(pa & ~0xFFFull), 0x1000, kIODirectionNone);
+    if (md == NULL)
+        return false;
+    bool ok = false;
+    IOMemoryMap *m = md->map();
+    if (m != NULL) {
+        *(volatile UInt32 *)((UInt8 *)m->getVirtualAddress() + (pa & 0xFFFull)) = val;
+        ok = true;
+        m->release();
+    }
+    md->release();
+    return ok;
+}
+
+/*
+ * Read SBRG and the two rail pins, validate pad ownership/mode and only then
+ * arm the write path. Read-only: the probe itself never writes.
+ */
+bool
+ItlMw8897::mwGpioProbe()
+{
+    /* SBRG is the 32-bit field at PNVA + 0x74; PNVA begins at 0x8BEC4018. */
+    UInt32 sbrg = 0;
+    if (!mwPhysRead32(0x8BEC4018ull + 0x74ull, &sbrg)) {
+        MWLOG("gpio: PNVA unreadable, rail path disabled");
+        return false;
+    }
+    fSoftc.gpioSbrg = sbrg;
+    const bool plausible = (sbrg >= 0xFD000000u && sbrg < 0xFDC00000u &&
+                            (sbrg & 0xFFFu) == 0);
+    /* GPCL[2] = {0x00AE0000, 0x18, 0x0400, ...}: the page SGOV writes. */
+    const UInt32 com  = sbrg + 0x00AE0000u;
+    const UInt32 page = sbrg + 0x00AE0400u;
+    UInt32 p12 = 0, p15 = 0, p12b = 0, p15b = 0;
+    bool r12 = mwPhysRead32((UInt64)page + 0x12u * 8u, &p12);
+    if (r12)
+        r12 = mwPhysRead32((UInt64)page + 0x12u * 8u, &p12b);
+    bool r15 = mwPhysRead32((UInt64)page + 0x15u * 8u, &p15);
+    if (r15)
+        r15 = mwPhysRead32((UInt64)page + 0x15u * 8u, &p15b);
+    fSoftc.gpioP12 = p12;
+    fSoftc.gpioP15 = p15;
+
+    /*
+     * A rail pin is only writable if its pad is in GPIO mode and owned by
+     * ACPI. Linux pinctrl-sunrisepoint is the reference:
+     *
+     *   PADCFG0 bits 13:10 PMODE      0 = GPIO
+     *   PADCFG0 bit  8    GPIOTXDIS   1 = output disabled
+     *   PADCFG0 bit  9    GPIORXDIS
+     *   PAD_OWN 4 bits/pad            0 = host GPIO, non-zero = native
+     *   HOSTSW_OWN 1 bit/pad          1 = host driver, 0 = ACPI
+     *   PADCFGLOCK / PADCFGLOCKTX     per-pad lock bits
+     *
+     * Measured on this machine (2026-11-23 00:15 bring-up):
+     *   pin 0x12 = 0x44000700  PMODE=1, TX disabled   -> native function
+     *   pin 0x15 = 0x44000102  PMODE=0, TX disabled, RX=1 -> GPIO input
+     * i.e. the ACPI PRWF pins are not outputs in the state macOS leaves them,
+     * so writing SGOV bit0 cannot cut the rail. Windows can because its GPIO
+     * driver reconfigures the pads. Keep the write path disarmed unless every
+     * check below passes.
+     */
+    UInt32 own = 0, hostsw = 0, lock = 0, locktx = 0;
+    const bool ro = mwPhysRead32((UInt64)com + 0x020u + (0x12u / 8u) * 4u, &own);
+    const bool rh = mwPhysRead32((UInt64)com + 0x0D0u, &hostsw);
+    const bool rl = mwPhysRead32((UInt64)com + 0x0A0u, &lock) &&
+                    mwPhysRead32((UInt64)com + 0x0A4u, &locktx);
+    UInt32 canary = 0;
+    const bool rc = mwPhysRead32((UInt64)sbrg + 0x01000000ull, &canary);
+
+    const UInt32 mode12 = (p12 >> 10) & 0xFu, mode15 = (p15 >> 10) & 0xFu;
+    const UInt32 txdis12 = (p12 >> 8) & 1u, txdis15 = (p15 >> 8) & 1u;
+    const UInt32 rxdis12 = (p12 >> 9) & 1u, rxdis15 = (p15 >> 9) & 1u;
+    const UInt32 own12 = (own >> ((0x12u % 8u) * 4u)) & 0xFu;
+    const UInt32 own15 = (own >> ((0x15u % 8u) * 4u)) & 0xFu;
+    const UInt32 hs12 = (hostsw >> 0x12u) & 1u;
+    const UInt32 hs15 = (hostsw >> 0x15u) & 1u;
+    const UInt32 lkt12 = (locktx >> 0x12u) & 1u, lkt15 = (locktx >> 0x15u) & 1u;
+
+    char reason[160];
+    reason[0] = '\0';
+    if (!plausible) {
+        snprintf(reason, sizeof(reason), "SBRG outside the PCH window");
+    } else if (!r12 || !r15 || !ro || !rh || !rl || !rc) {
+        snprintf(reason, sizeof(reason), "one or more registers unreadable");
+    } else if (canary != 0xFFFFFFFFu) {
+        snprintf(reason, sizeof(reason), "canary is 0x%08x, not 0xffffffff",
+                 canary);
+    } else if (p12 != p12b || p15 != p15b) {
+        snprintf(reason, sizeof(reason), "pad registers are not stable");
+    } else if (mode12 != 0u || mode15 != 0u) {
+        snprintf(reason, sizeof(reason), "pad mode %u/%u is not GPIO",
+                 (unsigned)mode12, (unsigned)mode15);
+    } else if (txdis12 != 0u || txdis15 != 0u) {
+        snprintf(reason, sizeof(reason), "TX output disabled (%u/%u)",
+                 (unsigned)txdis12, (unsigned)txdis15);
+    } else if (own12 != 0u || own15 != 0u) {
+        snprintf(reason, sizeof(reason), "PAD_OWN %u/%u is not host GPIO",
+                 (unsigned)own12, (unsigned)own15);
+    } else if (hs12 != 0u || hs15 != 0u) {
+        snprintf(reason, sizeof(reason), "HOSTSW_OWN held by a host driver (%u/%u)",
+                 (unsigned)hs12, (unsigned)hs15);
+    } else if (lkt12 != 0u || lkt15 != 0u) {
+        snprintf(reason, sizeof(reason), "PADCFGLOCKTX set (%u/%u)",
+                 (unsigned)lkt12, (unsigned)lkt15);
+    }
+    fSoftc.gpioOk = (reason[0] == '\0') ? 1u : 0u;
+
+    MWLOG("gpio: sbrg=0x%08x %s page=0x%08x p12=0x%08x p15=0x%08x "
+          "mode=%u/%u txdis=%u/%u rxdis=%u/%u",
+          sbrg, plausible ? "in-window" : "REJECTED", page, p12, p15,
+          (unsigned)mode12, (unsigned)mode15, (unsigned)txdis12,
+          (unsigned)txdis15, (unsigned)rxdis12, (unsigned)rxdis15);
+    MWLOG("gpio: own=%08x hostsw=%08x lock=%08x/%08x txlock=%u/%u -> %s",
+          own, hostsw, lock, locktx, (unsigned)lkt12, (unsigned)lkt15,
+          fSoftc.gpioOk ? "armed" : "writes disabled");
+    if (!fSoftc.gpioOk)
+        MWLOG("gpio: reason: %s", reason);
+
+    /*
+     * Read-only page dump, kept for the record: ten dwords spanning the SGOV
+     * entry of each pin. The 10-dword window shows the neighbouring pad
+     * configs and the per-pin index dword, which is what made the
+     * "PADCFG0 is at community+pin*8" assumption visibly wrong.
+     */
+    for (UInt32 k = 0; k < 2; k++) {
+        const UInt32 pin = (k == 0) ? 0x0012u : 0x0015u;
+        UInt32 w[10];
+        for (UInt32 j = 0; j < 10; j++) {
+            w[j] = 0xDEADBEEFu;
+            (void)mwPhysRead32((UInt64)page + (UInt64)pin * 8ull - 0x10ull +
+                               (UInt64)j * 4ull, &w[j]);
+        }
+        MWLOG("gpio: pin 0x020000%02x sgov %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+              pin, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
+
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+                 "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
+        fSoftc.dev->setProperty((k == 0) ? "mw8897.gpio.sgov12"
+                                         : "mw8897.gpio.sgov15", buf);
+        UInt32 cfg1 = 0;
+        (void)mwPhysRead32((UInt64)page + (UInt64)pin * 8ull + 4ull, &cfg1);
+        snprintf(buf, sizeof(buf), "%08x %08x", (k == 0) ? p12 : p15, cfg1);
+        fSoftc.dev->setProperty((k == 0) ? "mw8897.gpio.pad12"
+                                         : "mw8897.gpio.pad15", buf);
+    }
+    {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "%08x", own);
+        fSoftc.dev->setProperty("mw8897.gpio.own", buf);
+        snprintf(buf, sizeof(buf), "%08x", hostsw);
+        fSoftc.dev->setProperty("mw8897.gpio.hostsw", buf);
+        snprintf(buf, sizeof(buf), "%08x %08x", lock, locktx);
+        fSoftc.dev->setProperty("mw8897.gpio.lock", buf);
+        snprintf(buf, sizeof(buf), "%08x", canary);
+        fSoftc.dev->setProperty("mw8897.gpio.canary", buf);
+        fSoftc.dev->setProperty("mw8897.gpio.reason",
+                                fSoftc.gpioOk ? "pads drivable" : reason);
+    }
+    return fSoftc.gpioOk != 0;
+}
+
+/*
+ * One rail pin, bit 0 (the TX/RX page SGOV uses: bit0 is the output latch).
+ * Refuses to act unless the probe armed the path.
+ */
+bool
+ItlMw8897::mwGpioSet(UInt32 pin, UInt32 v)
+{
+    if (!fSoftc.gpioOk)
+        return false;
+    const UInt64 addr = (UInt64)fSoftc.gpioSbrg + 0x00AE0400ull +
+                        (UInt64)(pin & 0xFFFFu) * 8ull;
+    UInt32 cur = 0;
+    if (!mwPhysRead32(addr, &cur))
+        return false;
+    const UInt32 next = (v != 0) ? (cur | 1u) : (cur & ~1u);
+    if (next == cur)
+        return true;
+    return mwPhysWrite32(addr, next);
+}
+
+/*
+ * D3cold-equivalent recovery: the rail cycle the platform would perform if the
+ * OS could enter D3cold. Mirrors PRWF exactly - _OFF clears 0x02000012, waits
+ * 150 ms, clears 0x02000015, waits 100 ms; _ON sets the same two in the same
+ * order. The device keeps no state across the cut, so the BAR and the command
+ * register are restored and BAR2 is re-mapped before anything touches the
+ * chip again; a stale mapping would read the old window and look like a
+ * successful reset.
+ *
+ * Success is judged by the firmware cookie, not by a return code: after a real
+ * power cycle SCRATCH_3 can no longer be 0xFEDCBA00.
+ */
+bool
+ItlMw8897::mwGpioRailCycle()
+{
+    if (!fSoftc.gpioOk) {
+        MWLOG("gpio: rail cycle refused (probe not validated)");
+        return false;
+    }
+    const UInt32 bar2 = fSoftc.dev->configRead32(kIOPCIConfigBaseAddress2);
+    const UInt16 cmd  = fSoftc.dev->configRead16(kIOPCIConfigCommand);
+
+    (void)mwGpioSet(0x02000012u, 0); IOSleep(150);
+    (void)mwGpioSet(0x02000015u, 0); IOSleep(100);
+    MWLOG("gpio: rail DOWN (p15=0x%08x p12=0x%08x bar2=0x%08x cmd=0x%04x)",
+          fSoftc.gpioP15, fSoftc.gpioP12, bar2, cmd);
+    IOSleep(300);
+
+    (void)mwGpioSet(0x02000012u, 1); IOSleep(150);
+    (void)mwGpioSet(0x02000015u, 1); IOSleep(100);
+
+    fSoftc.dev->configWrite32(kIOPCIConfigBaseAddress2, bar2);
+    fSoftc.dev->setMemoryEnable(true);
+    fSoftc.dev->setBusMasterEnable(true);
+    IOSleep(100);
+
+    if (fSoftc.bar2Map != NULL) {
+        fSoftc.bar2Map->release();
+        fSoftc.bar2Map = NULL;
+    }
+    fSoftc.bar2Map = fSoftc.dev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    if (fSoftc.bar2Map == NULL) {
+        MWLOG("gpio: rail up but BAR2 re-map FAILED - reboot required");
+        fSoftc.regs = NULL;
+        return false;
+    }
+    fSoftc.regs   = (volatile UInt32 *)fSoftc.bar2Map->getVirtualAddress();
+    fSoftc.regLen = fSoftc.bar2Map->getLength();
+
+    fSoftc.gpioCycles++;
+    const UInt32 sc3 = hwRead(MW8897_SCRATCH_3);
+    MWLOG("gpio: rail UP, scratch3=0x%08x (0xfedcba00 = the old firmware survived)",
+          sc3);
+    return (sc3 != 0xFEDCBA00u);
+}
+
+
+/*
+ * Raw rail-pin write for the boot test: unlike mwGpioSet() it does not require
+ * gpioOk, because the test reconfigures the pads itself. Bit 0 of the SGOV
+ * dword is the TX latch; the read-back is part of the primitive.
+ */
+bool
+ItlMw8897::mwGpioBitRaw(UInt32 pin, UInt32 v)
+{
+    const UInt64 addr = (UInt64)fSoftc.gpioSbrg + 0x00AE0400ull +
+                        (UInt64)(pin & 0xFFFFu) * 8ull;
+    UInt32 cur = 0, rb = 0;
+    if (!mwPhysRead32(addr, &cur))
+        return false;
+    const UInt32 next = (v != 0) ? (cur | 1u) : (cur & ~1u);
+    if (next != cur && !mwPhysWrite32(addr, next))
+        return false;
+    if (!mwPhysRead32(addr, &rb))
+        return false;
+    return (rb & 1u) == (v & 1u);
+}
+
+/*
+ * One-shot boot-time D3cold experiment (tune rail_test=1).
+ *
+ * Runs before the firmware download, when the chip is still the boot ROM, so a
+ * power cut cannot corrupt a live firmware or ring. It:
+ *   1. re-reads SBRG/canary/PAD_OWN/PADCFGLOCK and refuses unless the two pads
+ *      are unlocked, not native-owned, and stable;
+ *   2. writes a sentinel to SCRATCH_12 (before hwWaitFirmwareReady rewrites it);
+ *   3. quiesces the endpoint (host int mask 0, bus master/memory off);
+ *   4. temporarily sets PADCFG0 PMODE=GPIO and clears GPIOTXDIS (and GPIORXDIS
+ *      on pin 0x12), with read-back verification;
+ *   5. pulses exactly like PRWF._OFF/_ON (0x12=0/150 ms, 0x15=0/100 ms,
+ *      300 ms, 0x12=1/150 ms, 0x15=1/100 ms);
+ *   6. restores the original PADCFG0 dwords, BAR, command, memory/bus master
+ *      and the BAR2 mapping;
+ *   7. reads the sentinel back: it must be gone (and not 0xffffffff) for a real
+ *      power cut. An unchanged sentinel means these pins are not the rail.
+ *
+ * Any read-back mismatch before the pulse aborts without touching the rail; a
+ * mismatch during/after it restores everything, logs "reboot required" and
+ * returns false. Default is off; this is the only function that writes a pad.
+ */
+bool
+ItlMw8897::mwGpioRailTest()
+{
+    if (fSoftc.dev == NULL || fSoftc.regs == NULL || fSoftc.gpioSbrg == 0)
+        return false;
+
+    const UInt32 com  = fSoftc.gpioSbrg + 0x00AE0000u;
+    const UInt32 page = fSoftc.gpioSbrg + 0x00AE0400u;
+    UInt32 sbrg = 0, canary = 0, own = 0, hostsw = 0, lock = 0, locktx = 0;
+    UInt32 cfg12 = 0, cfg15 = 0, cfg12b = 0, cfg15b = 0;
+
+    if (!mwPhysRead32(0x8BEC4018ull + 0x74ull, &sbrg) ||
+        sbrg != fSoftc.gpioSbrg ||
+        sbrg < 0xFD000000u || sbrg >= 0xFDC00000u ||
+        (sbrg & 0xFFFu) != 0) {
+        MWLOG("rail: refused, SBRG check failed");
+        return false;
+    }
+    if (!mwPhysRead32((UInt64)sbrg + 0x01000000ull, &canary) ||
+        canary != 0xFFFFFFFFu ||
+        !mwPhysRead32((UInt64)com + 0x028u, &own) ||
+        !mwPhysRead32((UInt64)com + 0x0D0u, &hostsw) ||
+        !mwPhysRead32((UInt64)com + 0x0A0u, &lock) ||
+        !mwPhysRead32((UInt64)com + 0x0A4u, &locktx) ||
+        !mwPhysRead32((UInt64)page + 0x12u * 8u, &cfg12) ||
+        !mwPhysRead32((UInt64)page + 0x15u * 8u, &cfg15) ||
+        !mwPhysRead32((UInt64)page + 0x12u * 8u, &cfg12b) ||
+        !mwPhysRead32((UInt64)page + 0x15u * 8u, &cfg15b)) {
+        MWLOG("rail: refused, register read failed");
+        return false;
+    }
+    const UInt32 own12 = (own >> ((0x12u % 8u) * 4u)) & 0xFu;
+    const UInt32 own15 = (own >> ((0x15u % 8u) * 4u)) & 0xFu;
+    const UInt32 lkt12 = (locktx >> 0x12u) & 1u;
+    const UInt32 lkt15 = (locktx >> 0x15u) & 1u;
+    if (cfg12 != cfg12b || cfg15 != cfg15b ||
+        own12 != 0 || own15 != 0 || lkt12 != 0 || lkt15 != 0) {
+        MWLOG("rail: refused (stable=%d own=%u/%u txlock=%u/%u)",
+              (cfg12 == cfg12b && cfg15 == cfg15b) ? 1 : 0,
+              (unsigned)own12, (unsigned)own15,
+              (unsigned)lkt12, (unsigned)lkt15);
+        return false;
+    }
+    MWLOG("rail: pre cfg12=0x%08x cfg15=0x%08x own=%08x hostsw=%08x "
+          "lock=%08x/%08x", cfg12, cfg15, own, hostsw, lock, locktx);
+
+    const UInt32 sentinel = 0xA5A55A5Au;
+    hwWrite(MW8897_SCRATCH_12, sentinel);
+    IOSleep(2);
+    const UInt32 pre = hwRead(MW8897_SCRATCH_12);
+    if (pre != sentinel) {
+        MWLOG("rail: refused, SCRATCH_12 readback 0x%08x", pre);
+        return false;
+    }
+    const UInt32 bar2 = fSoftc.bar2Base ? fSoftc.bar2Base
+        : fSoftc.dev->configRead32(kIOPCIConfigBaseAddress2);
+
+    /* Quiesce: no host interrupt, no bus master, no memory decode. */
+    hwWrite(MW8897_HOST_INT_MASK, 0);
+    for (UInt32 i = 0; i < 20 && fSoftc.cmdInFlight != 0; i++)
+        IOSleep(10);
+    fSoftc.dev->setBusMasterEnable(false);
+    fSoftc.dev->setMemoryEnable(false);
+    IOSleep(20);
+
+    bool padsChanged = false;
+    bool ok = true;
+    UInt32 n12 = cfg12, n15 = cfg15;
+    n12 &= ~(0xFu << 10);          /* PMODE = GPIO */
+    n12 &= ~(1u << 8);             /* GPIOTXDIS = 0 */
+    n12 &= ~(1u << 9);             /* GPIORXDIS = 0 */
+    n15 &= ~(0xFu << 10);
+    n15 &= ~(1u << 8);
+    const bool w12 = mwPhysWrite32((UInt64)page + 0x12u * 8u, n12);
+    const bool w15 = mwPhysWrite32((UInt64)page + 0x15u * 8u, n15);
+    padsChanged = w12 || w15;
+    if (!w12 || !w15) {
+        ok = false;
+    } else if (!mwPhysRead32((UInt64)page + 0x12u * 8u, &cfg12b) ||
+               !mwPhysRead32((UInt64)page + 0x15u * 8u, &cfg15b)) {
+        ok = false;
+    } else if ((cfg12b & (0xFu << 10)) != 0 || (cfg12b & (1u << 8)) != 0 ||
+               (cfg15b & (0xFu << 10)) != 0 || (cfg15b & (1u << 8)) != 0) {
+        MWLOG("rail: pad reconfig readback 0x%08x/0x%08x - abort",
+              cfg12b, cfg15b);
+        ok = false;
+    }
+
+    if (ok) {
+        MWLOG("rail: pads as GPIO (0x%08x/0x%08x), pulsing", cfg12b, cfg15b);
+        if (!mwGpioBitRaw(0x12u, 0)) ok = false;
+        IOSleep(150);
+        if (ok && !mwGpioBitRaw(0x15u, 0)) ok = false;
+        IOSleep(100);
+        IOSleep(300);
+        if (ok && !mwGpioBitRaw(0x12u, 1)) ok = false;
+        IOSleep(150);
+        if (ok && !mwGpioBitRaw(0x15u, 1)) ok = false;
+        IOSleep(100);
+        if (!ok) {
+            /* Best effort: leave both latches high before restoring. */
+            (void)mwGpioBitRaw(0x12u, 1);
+            (void)mwGpioBitRaw(0x15u, 1);
+            MWLOG("rail: PULSE FAILED - power state unknown, reboot required");
+        }
+    }
+
+    if (padsChanged) {
+        (void)mwPhysWrite32((UInt64)page + 0x12u * 8u, cfg12);
+        (void)mwPhysWrite32((UInt64)page + 0x15u * 8u, cfg15);
+        UInt32 r12 = 0, r15 = 0;
+        (void)mwPhysRead32((UInt64)page + 0x12u * 8u, &r12);
+        (void)mwPhysRead32((UInt64)page + 0x15u * 8u, &r15);
+        if (r12 != cfg12 || r15 != cfg15) {
+            MWLOG("rail: PADCFG0 restore mismatch 0x%08x/0x%08x "
+                  "(want 0x%08x/0x%08x) - reboot required",
+                  r12, r15, cfg12, cfg15);
+            ok = false;
+        }
+    }
+
+    /* Restore the endpoint: BAR, command, memory/bus master, mapping. */
+    fSoftc.dev->configWrite32(kIOPCIConfigBaseAddress2, bar2);
+    fSoftc.dev->setMemoryEnable(true);
+    fSoftc.dev->setBusMasterEnable(true);
+    IOSleep(20);
+    if (fSoftc.bar2Map != NULL) {
+        fSoftc.bar2Map->release();
+        fSoftc.bar2Map = NULL;
+    }
+    fSoftc.regs = NULL;
+    fSoftc.bar2Map = fSoftc.dev->mapDeviceMemoryWithRegister(
+        kIOPCIConfigBaseAddress2);
+    if (fSoftc.bar2Map == NULL) {
+        MWLOG("rail: BAR2 re-map FAILED - reboot required");
+        return false;
+    }
+    fSoftc.regs = (volatile UInt32 *)fSoftc.bar2Map->getVirtualAddress();
+    fSoftc.regLen = fSoftc.bar2Map->getLength();
+    IOSleep(20);
+
+    const UInt32 after = hwRead(MW8897_SCRATCH_12);
+    const UInt32 sc3 = hwRead(MW8897_SCRATCH_3);
+    const bool responded = (after != 0xFFFFFFFFu);
+    const bool cut = responded && (after != sentinel) && ok;
+    MWLOG("rail: result pre=0x%08x after=0x%08x sc3=0x%08x ok=%d cut=%s",
+          pre, after, sc3, ok ? 1 : 0, cut ? "YES" : "NO");
+    if (!responded)
+        MWLOG("rail: chip did not answer after the pulse - reboot required");
+    return cut;
+}
+
+
+/*
+ * ACPI D3cold request, the macOS analogue of mwifiex's
+ * pci_set_power_state(PCI_D3cold) (pcie_quirks.c:94-147).
+ *
+ * mwifiex asks the PCI core; macOS has no pci_set_power_state and no public
+ * IOPCIDevice D3cold API.  The only path that actually evaluates _PR3 is the
+ * ACPI namespace, and AppleACPIPlatform exports the ACPICA entry points, so
+ * this test calls the PowerResource methods directly:
+ *
+ *   \_SB.PCI0.RP09.PXSX.PRWF._OFF   (_PR3 of the endpoint: the rail)
+ *   \_SB.PCI0.RP09.PXP._OFF         (root port link resource)
+ *
+ * then _ON in the reverse order.  This is exactly what _PR3/PRWF._OFF would
+ * do; it bypasses the OS power-resource reference counting, so it is
+ * test-only and default-off.  Success is judged by a SCRATCH_12 sentinel,
+ * as in the GPIO rail test: if the chip lost power the sentinel is gone.
+ * Runs before the firmware download, on the boot ROM, bus mastering off.
+ */
+extern "C" {
+typedef void *      ACPI_HANDLE;
+typedef UInt32      ACPI_STATUS;
+extern ACPI_STATUS  AcpiGetHandle(ACPI_HANDLE parent, const char *path,
+                                  ACPI_HANDLE *ret);
+extern ACPI_STATUS  AcpiEvaluateObject(ACPI_HANDLE obj, const char *path,
+                                       void *params, void *ret);
+}
+
+bool
+ItlMw8897::mwAcpiD3coldTest()
+{
+    if (fSoftc.dev == NULL || fSoftc.regs == NULL)
+        return false;
+
+    ACPI_HANDLE prwf = NULL, pxp = NULL;
+    const ACPI_STATUS r1 = AcpiGetHandle(NULL, "\\_SB.PCI0.RP09.PXSX.PRWF", &prwf);
+    const ACPI_STATUS r2 = AcpiGetHandle(NULL, "\\_SB.PCI0.RP09.PXP", &pxp);
+    MWLOG("d3cold: AcpiGetHandle prwf=0x%x (%p) pxp=0x%x (%p)",
+          (unsigned)r1, (void *)prwf, (unsigned)r2, (void *)pxp);
+    if (prwf == NULL) {
+        MWLOG("d3cold: PRWF not found, no ACPI request");
+        return false;
+    }
+
+    const UInt32 sentinel = 0xA5A55A5Au;
+    hwWrite(MW8897_SCRATCH_12, sentinel);
+    IOSleep(2);
+    const UInt32 pre = hwRead(MW8897_SCRATCH_12);
+    if (pre != sentinel) {
+        MWLOG("d3cold: SCRATCH_12 readback 0x%08x, refused", pre);
+        return false;
+    }
+    const UInt32 bar2 = fSoftc.bar2Base ? fSoftc.bar2Base
+        : fSoftc.dev->configRead32(kIOPCIConfigBaseAddress2);
+
+    hwWrite(MW8897_HOST_INT_MASK, 0);
+    fSoftc.dev->setBusMasterEnable(false);
+    fSoftc.dev->setMemoryEnable(false);
+    IOSleep(20);
+
+    /* mwifiex order: device D3cold, then parent; _ON in reverse. */
+    const ACPI_STATUS offR = AcpiEvaluateObject(prwf, "_OFF", NULL, NULL);
+    const ACPI_STATUS offP = (pxp != NULL)
+        ? AcpiEvaluateObject(pxp, "_OFF", NULL, NULL) : 0xFFFFFFFFu;
+    MWLOG("d3cold: _OFF prwf=0x%x pxp=0x%x", (unsigned)offR, (unsigned)offP);
+    IOSleep(300);
+    const ACPI_STATUS onP = (pxp != NULL)
+        ? AcpiEvaluateObject(pxp, "_ON", NULL, NULL) : 0xFFFFFFFFu;
+    const ACPI_STATUS onR = AcpiEvaluateObject(prwf, "_ON", NULL, NULL);
+    MWLOG("d3cold: _ON prwf=0x%x pxp=0x%x", (unsigned)onR, (unsigned)onP);
+    IOSleep(100);
+
+    fSoftc.dev->configWrite32(kIOPCIConfigBaseAddress2, bar2);
+    fSoftc.dev->setMemoryEnable(true);
+    fSoftc.dev->setBusMasterEnable(true);
+    IOSleep(20);
+    if (fSoftc.bar2Map != NULL) {
+        fSoftc.bar2Map->release();
+        fSoftc.bar2Map = NULL;
+    }
+    fSoftc.regs = NULL;
+    fSoftc.bar2Map = fSoftc.dev->mapDeviceMemoryWithRegister(
+        kIOPCIConfigBaseAddress2);
+    if (fSoftc.bar2Map == NULL) {
+        MWLOG("d3cold: BAR2 re-map FAILED - reboot required");
+        return false;
+    }
+    fSoftc.regs = (volatile UInt32 *)fSoftc.bar2Map->getVirtualAddress();
+    fSoftc.regLen = fSoftc.bar2Map->getLength();
+    IOSleep(20);
+
+    const UInt32 after = hwRead(MW8897_SCRATCH_12);
+    const UInt32 sc3 = hwRead(MW8897_SCRATCH_3);
+    const bool responded = (after != 0xFFFFFFFFu);
+    const bool cut = responded && (after != sentinel) &&
+                     offR == 0 && onR == 0;
+    MWLOG("d3cold: result pre=0x%08x after=0x%08x sc3=0x%08x cut=%s",
+          pre, after, sc3, cut ? "YES" : "NO");
+    if (!responded)
+        MWLOG("d3cold: chip did not answer after _ON - reboot required");
+    if (fSoftc.dev != NULL)
+        fSoftc.dev->setProperty("mw8897.d3cold", cut ? "cut" : "no-cut");
+    return cut;
+}
+
+
+/*
+ * PCIe Function Level Reset, the macOS replacement for the FLR step Linux'
+ * pci_try_reset_function() performs.
+ *
+ * macOS exposes no IOKit FLR API; the PCIe Device Control register's Initiate
+ * Function Level Reset bit (cap+0x08 bit 15) is the hardware operation.
+ * FLR resets the PCI function (BAR/command/MSI state) but on this Surface it
+ * does not necessarily reset the firmware CPU - upstream's D3cold quirk exists
+ * because FLR alone cannot recover a hung firmware.  The state machine handles
+ * both outcomes: after this function the caller goes through mwRecover(),
+ * which re-maps the BAR (including the 0x0000000c SBR/FLR case) and branches
+ * on SCRATCH_3.
+ *
+ * Returns true only if the FLR bit self-cleared and config space answers
+ * again.  Memory/bus master are deliberately left off; mwTransportUp()
+ * restores them.
+ */
+bool
+ItlMw8897::mwFlrReset()
+{
+    if (fSoftc.dev == NULL || fSoftc.regs == NULL)
+        return false;
+
+    const UInt8 cap = mwPciExpCapOffset(fSoftc.dev);
+    if (cap == 0) {
+        MWLOG("flr: no PCIe capability");
+        return false;
+    }
+    const UInt32 devcap = fSoftc.dev->configRead32((UInt8)(cap + 0x04u));
+    if ((devcap & 0x10000000u) == 0) {
+        MWLOG("flr: device reports no FLR capability (devcap=0x%08x)", devcap);
+        return false;
+    }
+
+    hwWrite(MW8897_HOST_INT_MASK, 0);
+    for (UInt32 i = 0; i < 20 && fSoftc.cmdInFlight != 0; i++)
+        IOSleep(10);
+    fSoftc.dev->setBusMasterEnable(false);
+    fSoftc.dev->setMemoryEnable(false);
+    IOSleep(20);
+
+    const UInt16 ctl = fSoftc.dev->configRead16((UInt8)(cap + 0x08u));
+    fSoftc.dev->configWrite16((UInt8)(cap + 0x08u), (UInt16)(ctl | 0x8000u));
+    bool cleared = false;
+    for (UInt32 i = 0; i < 100; i++) {       /* 100 ms */
+        if ((fSoftc.dev->configRead16((UInt8)(cap + 0x08u)) & 0x8000u) == 0) {
+            cleared = true;
+            break;
+        }
+        IODelay(1000);
+    }
+    IOSleep(100);
+
+    UInt16 vid = 0xFFFFu;
+    for (UInt32 i = 0; i < 20; i++) {        /* 200 ms */
+        vid = fSoftc.dev->configRead16(kIOPCIConfigVendorID);
+        if (vid != 0xFFFFu)
+            break;
+        IOSleep(10);
+    }
+    MWLOG("flr: cap=0x%02x devcap=0x%08x ctl=0x%04x cleared=%d vendor=0x%04x",
+          cap, devcap, ctl, cleared ? 1 : 0, vid);
+    return cleared && vid != 0xFFFFu;
+}
+
+/*
+ * Take the PCIe link out of ASPM L1 and its L1.1/L1.2 substates.
+ *
+ * mwifiex commit e5f4eb82 ("Read a PCI register after writing the TX ring write
+ * pointer") states the mechanism for this part: "On the 88W8897 PCIe+USB card
+ * the firmware randomly crashes after setting the TX ring write pointer ...
+ * This fixes a bug where during RX/TX traffic and with ASPM L1 substates
+ * enabled ... the firmware crashes and eventually a command timeout appears in
+ * the logs." linux-surface reaches the same conclusion as per-machine quirks
+ * (Surface Book 2 / Pro 5: disable L1.2; Surface 3 / Pro 3: disable L1 and all
+ * substates).
+ *
+ * Our own survey has always shown the substates enabled - card 0x40A0440F and
+ * root port 0x40A04C0F, both with the ASPM L1.0/L1.1/L1.2 bits set - and the
+ * root port also has Link Control ASPM = L0s|L1 (0x0043). The downstream port
+ * decides whether the link enters L1, so clearing the card's Link Control alone
+ * (the 2026-10-30 attempt) could not have helped.
+ *
+ * One idempotent write per node: L1SS Control 1 bit 2 (ASPM L1.2) <- 0.
+ * Link Control is deliberately left alone - see the note inside the loop.
+ * The caller's follow-up survey re-reads the values, logs the transition and
+ * republishes ioreg.
+ *
+ * Default is OFF (aspm_fix=0). Three variants were deployed on 2026-11-22 and
+ * every one of them brought the RX engine down faster than the baseline:
+ * full disable wedged downstream TLP delivery immediately, L1.2-only froze
+ * rx.frames at 27,142, and L1.2-only with a link retrain froze it at 35,140
+ * (rxWr=0x4) three minutes after boot. The control run with aspm_fix=0 reached
+ * 67,677 frames under the same load. This firmware manages its own L1SS, so a
+ * host-side write after the link is up fights it; keep the path only as a
+ * documented experiment, never as the default.
+ */
+void
+ItlMw8897::mwAspmQuiesce(const char *why)
+{
+    if ((!fSoftc.aspmFix && !fSoftc.aspmParentOnly) || fSoftc.dev == NULL)
+        return;
+
+    IOPCIDevice *nodes[3];
+    UInt32 nodeN = 0;
+    nodes[nodeN++] = fSoftc.dev;
+    IORegistryEntry *p = fSoftc.dev->getParentEntry(gIOServicePlane);
+    while (p != NULL && nodeN < 3) {
+        if (OSDynamicCast(IOPCIDevice, p) != NULL)
+            nodes[nodeN++] = (IOPCIDevice *)p;
+        p = p->getParentEntry(gIOServicePlane);
+    }
+
+    /*
+     * aspm_parent (2026-11-24, E4) is deliberately narrower than aspm_fix:
+     * only the immediate upstream root port (nodes[1]), only the two ASPM
+     * substate enables (L1.1 bit 1, L1.2 bit 2). The card's own L1SS control
+     * and the PCI-PM L1.2 bit stay as the firmware left them. This is the
+     * single-variable form of the linux-surface "disable L1.2 / L1.1" quirk;
+     * aspm_fix's all-node variant was measured worse on 2026-11-22.
+     */
+    const UInt32 first = fSoftc.aspmParentOnly ? 1u : 0u;
+    const UInt32 last  = fSoftc.aspmParentOnly
+                         ? ((nodeN > 1u) ? 2u : 1u) : nodeN;
+    const UInt32 clearMask = fSoftc.aspmParentOnly ? 0x0006u : 0x0004u;
+    if (fSoftc.aspmParentOnly)
+        fSoftc.aspmParentFixed++;
+    else
+        fSoftc.aspmFixed++;
+
+    for (UInt32 n = first; n < last; n++) {
+        IOPCIDevice *d = nodes[n];
+        bool l1ss = false;
+
+        /*
+         * L1.2 only in the historical aspm_fix path. Measured 2026-11-22
+         * 20:10: clearing Link Control [1:0] and all substate bits together
+         * wedged downstream TLP delivery on this platform - association
+         * succeeded, the AP was never heard again, RX froze with tx and
+         * HostCmd healthy, and the control run with the same binary and
+         * aspm_fix=0 was fine. Disabling ASPM on a live root port is the part
+         * that cannot be done after the link is up, so this stays with the
+         * smallest change linux-surface actually ships for the closest
+         * machines (Surface Book 2 / Pro 5: "disable L1.2").
+         */
+        const UInt32 l1ssOff = mwPciExtCapOffset(d, 0x001Eu);
+        if (l1ssOff != 0) {
+            const IOByteCount c1 = (IOByteCount)(l1ssOff + 0x08u);
+            const UInt32 ctl = d->extendedConfigRead32(c1);
+            if ((ctl & clearMask) != 0) {
+                d->extendedConfigWrite32(c1, ctl & ~clearMask);
+                l1ss = true;
+            }
+        }
+        MWLOG("aspm: %s node%u %s %s=%s",
+              (why != NULL) ? why : "?", (unsigned)n,
+              (n == 0) ? "wifi" : "parent",
+              fSoftc.aspmParentOnly ? "l1.1|l1.2" : "l1.2",
+              l1ss ? "cleared" : "off");
+    }
+    /*
+     * Retrain the link once both ends agree.
+     *
+     * Changing substate enables on a live link needs a renegotiation; without
+     * it the two ports can end up in a mixed view of which substates exist and
+     * the downstream direction stops delivering TLPs. Measured 2026-11-22:
+     * 20:10 (LnkCtl cleared as well) association succeeded but the AP was never
+     * heard again, and 20:32 (L1.2 only, no retrain) rx.frames froze at 27,142
+     * about three minutes into the boot while the control run with aspm_fix=0
+     * reached 67,677 under the same load. Linux retrains after touching these
+     * registers (pcie_retrain_link), so do the same and bound the wait.
+     */
+    if (nodeN >= 2) {
+        IOPCIDevice *up = nodes[1];
+        const UInt8 cap = mwPciExpCapOffset(up);
+        if (cap != 0 && cap <= 0xE0u) {
+            const UInt16 ctl = up->configRead16((UInt8)(cap + 0x10u));
+            up->configWrite16((UInt8)(cap + 0x10u), (UInt16)(ctl | 0x0020u));
+            for (int i = 0; i < 20; i++) {          /* Link Training, 20 ms cap */
+                if ((up->configRead16((UInt8)(cap + 0x12u)) & 0x0800u) == 0)
+                    break;
+                IODelay(1000);
+            }
+            MWLOG("aspm: %s retrained (lnksta=0x%04x)",
+                  (why != NULL) ? why : "?",
+                  (unsigned)up->configRead16((UInt8)(cap + 0x12u)));
+        }
+    }
+    mwAspmSurvey("aspm-fix");
+    mwTrace(fSoftc.aspmParentOnly ? "aspm parent l1.1/l1.2 disabled"
+                                  : "aspm l1ss disabled");
+}
+
 
 /*
  * IE scanner with the same contract as P3's findIe() (Marvell8897.cpp:2078):
@@ -3689,6 +5666,16 @@ ItlMw8897::mwAssociate()
     }
 
     if (result == 0 && status == 0 && fSoftc.rePsMode) {
+        /*
+         * P7: a new association starts from CAM again. If a feature is armed,
+         * the tick below enables exactly that one after this DIS pair; the
+         * counters are reset so Auto DS gets one fresh attempt per link.
+         */
+        if (fSoftc.autoDsOn || fSoftc.psModeOn) {
+            fSoftc.autoDsEnables = 0;
+            fSoftc.autoDsFails = 0;
+            fSoftc.psModeApplied = 0;
+        }
         if (mwReDisablePs())
             mwTrace("ps-off post-assoc");
         else
@@ -4676,8 +6663,7 @@ ItlMw8897::mwSbrReset()
  * READY afterwards, nothing was reset and that is reported as a failure
  * instead of being papered over.
  */
-#define MW_PCI_STATUS_REG   0x06
-#define MW_PCI_CAP_PTR      0x34
+/* MW_PCI_STATUS_REG / MW_PCI_CAP_PTR are defined once, above mwAspmSurvey(). */
 #define MW_PCI_PM_CAP_ID    0x01
 #define MW_PCI_PMCSR_REG    0x04        /* relative to the PM capability */
 #define MW_PCI_PM_D0        0x00u
@@ -4954,6 +6940,160 @@ ItlMw8897::mwPmCycle(bool includeDevice)
     return kIOReturnSuccess;
 }
 
+/* ------------------------------------------------------------------ */
+/* Recovery pipeline (2026-11-20): the upstream template, by name      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Stage identifiers, named after the mwifiex functions they stand for. The
+ * point is that a boot log can be read against drivers/net/wireless/marvell/
+ * mwifiex without a translation table:
+ *
+ *   QUIESCE   mwifiex_uninit_sw()/down_dev()      stop the service thread
+ *   STOP_FW   mwifiex_shutdown_sw()               deauth + HostCmd 0x00AA
+ *   RESET     pci_try_reset_function() (+ Surface D3cold quirk)
+ *   DOWNLOAD  mwifiex_reinit_sw()                 firmware + rings + HW spec
+ *   DATA_PATH init_fw_port() / enable data path   MAC_CONTROL
+ *   MLME      ieee80211_restart_hw()              scan + re-associate
+ */
+enum {
+    MW_RST_STAGE_IDLE = 0,
+    MW_RST_STAGE_QUIESCE,
+    MW_RST_STAGE_STOP_FW,
+    MW_RST_STAGE_RESET,
+    MW_RST_STAGE_DOWNLOAD,
+    MW_RST_STAGE_DATA_PATH,
+    MW_RST_STAGE_MLME,
+    MW_RST_STAGE_DONE,
+    MW_RST_STAGE_FAILED
+};
+
+/*
+ * Why a restart was started. Upstream has exactly three triggers
+ * (cmdevt.c:935 command timeout, main.c:1042 TX timeout, init.c:51 wakeup
+ * failure); ours are the data-path ladder it cannot see, plus those two.
+ */
+enum {
+    MW_RST_TRIG_WATCHDOG = 0,   /* 30 s of "TX out, nothing in"   */
+    MW_RST_TRIG_DATALOSS = 1,   /* second declared loss, same rxWr */
+    MW_RST_TRIG_CMD_TIMEOUT = 2,/* radioDegraded: 3 command timeouts */
+    MW_RST_TRIG_WAKE = 3,       /* firmware stopped answering wakeups */
+    MW_RST_TRIG_OTHER = 4
+};
+
+/* Consecutive wakeup failures that mean the firmware is not coming back. */
+#define MW8897_WAKE_FAIL_RESET 3u
+
+static const char *
+mwRstStageName(UInt32 s)
+{
+    switch (s) {
+    case MW_RST_STAGE_QUIESCE:   return "quiesce";
+    case MW_RST_STAGE_STOP_FW:   return "stop-fw";
+    case MW_RST_STAGE_RESET:     return "reset";
+    case MW_RST_STAGE_DOWNLOAD:  return "download";
+    case MW_RST_STAGE_DATA_PATH: return "data-path";
+    case MW_RST_STAGE_MLME:      return "mlme";
+    case MW_RST_STAGE_DONE:      return "done";
+    case MW_RST_STAGE_FAILED:    return "failed";
+    default:                     return "idle";
+    }
+}
+
+static const char *
+mwRstTrigName(UInt32 t)
+{
+    switch (t) {
+    case MW_RST_TRIG_DATALOSS:    return "data-loss";
+    case MW_RST_TRIG_CMD_TIMEOUT: return "cmd-timeout";
+    case MW_RST_TRIG_WAKE:        return "wake-fail";
+    case MW_RST_TRIG_OTHER:       return "other";
+    default:                      return "watchdog";
+    }
+}
+
+void
+ItlMw8897::mwRestartStage(UInt32 stage, IOReturn rc)
+{
+    fSoftc.restartStage = stage;
+    fSoftc.restartRc = (UInt32)rc;
+    fSoftc.restartStageMs = (fSoftc.restartStartMs != 0)
+        ? (UInt32)(mwAbsMs() - fSoftc.restartStartMs) : 0;
+    /*
+     * One line per stage. The pipeline is the only thing that can bring a
+     * wedged chip back, so its trace is worth more than any other log line in
+     * this driver - but it is also bounded: at most eight per attempt, at most
+     * MW8897_MAX_RESTARTS attempts per boot.
+     */
+    MWLOG("restart: stage=%s rc=0x%08x t+%u ms (trigger=%s)",
+          mwRstStageName(stage), (unsigned)rc,
+          (unsigned)fSoftc.restartStageMs, mwRstTrigName(fSoftc.restartTrig));
+    /*
+     * Publish here, not only from mwPublishStatus(). The pipeline stops the
+     * service thread - the only caller of mwPublishStatus - so a pipeline that
+     * hangs (measured 2026-11-21 13:09: a hard freeze during the firmware
+     * re-download) left no stage at all in ioreg, and the crash could not be
+     * attributed to a step.
+     */
+    if (fSoftc.dev != NULL) {
+        fSoftc.dev->setProperty("mw8897.restart.stage",
+                                (unsigned long long)stage, 32);
+        fSoftc.dev->setProperty("mw8897.restart.stage.name",
+                                mwRstStageName(stage));
+        fSoftc.dev->setProperty("mw8897.restart.stage.rc",
+                                (unsigned long long)(UInt32)rc, 32);
+        fSoftc.dev->setProperty("mw8897.restart.stage.ms",
+                                (unsigned long long)fSoftc.restartStageMs, 32);
+        fSoftc.dev->setProperty("mw8897.restart.trigger",
+                                mwRstTrigName(fSoftc.restartTrig));
+    }
+}
+
+/*
+ * Start the pipeline on its own thread. Every trigger goes through here:
+ * mwRadioRestart() waits for the service thread to exit and takes the chip
+ * gate, so it can never run on the service thread itself.
+ */
+void
+ItlMw8897::mwStartRestart(UInt32 trig, const char *why)
+{
+    if (fSoftc.restartPending != 0)
+        return;
+    if (fSoftc.restarts >= MW8897_MAX_RESTARTS)
+        return;
+    if (fSoftc.restartEnabled == 0) {
+        /* Detection stays on, recovery is opt-in (mw8897.restart=1). */
+        return;
+    }
+    /*
+     * resetmode=4 means "keep the link, do not touch the hardware, just
+     * re-download the firmware". Measured 2026-11-21 13:09: with it armed, a
+     * load-induced RX stall triggered the pipeline and the machine hard-froze
+     * during that re-download; the same stall with restart=0 left the machine
+     * alive and even tolerated two full capture passes. A mode that cannot
+     * reset the chip must therefore never be selected automatically - it stays
+     * reachable only by hand, with the owner present.
+     */
+    if (fSoftc.resetMode == 4) {
+        MWLOG("restart: not scheduling (%s) - resetmode=4 cannot recover a dead "
+              "chip and must not run unattended", (why != NULL) ? why : "?");
+        return;
+    }
+    fSoftc.restartTrig = trig;
+    fSoftc.restartPending = 1;
+    MWLOG("restart: scheduling (%s, trigger=%s, attempt #%u)",
+          (why != NULL) ? why : "?", mwRstTrigName(trig),
+          (unsigned)fSoftc.restarts + 1);
+    thread_t th = NULL;
+    if (kernel_thread_start(&ItlMw8897::hwRestartThreadEntry, this, &th)
+            == KERN_SUCCESS && th != NULL) {
+        thread_deallocate(th);
+    } else {
+        MWLOG("restart: kernel_thread_start failed");
+        fSoftc.restartPending = 0;
+    }
+}
+
 void
 ItlMw8897::mwRadioRestart()
 {
@@ -4963,9 +7103,19 @@ ItlMw8897::mwRadioRestart()
         fSoftc.restartPending = 0;
         return;
     }
-    MWLOG("restart: RX wedged (rx.wr=0x%x for >30 s, tx=%u), restarting radio (#%u)",
-          fSoftc.rxWr, (unsigned)fSoftc.txSent, (unsigned)fSoftc.restarts + 1);
+    /*
+     * Entry line. The stage lines that follow carry the per-step result; this
+     * one names the trigger, because the same pipeline runs for all of them
+     * and a wedged boot has to say which detector fired.
+     */
+    MWLOG("restart: pipeline start (trigger=%s, rx.wr=0x%x tx=%u, rx.frames=%u, "
+          "cmd.timeouts=%u, attempt #%u)",
+          mwRstTrigName(fSoftc.restartTrig), fSoftc.rxWr, (unsigned)fSoftc.txSent,
+          (unsigned)fSoftc.rxFrames, (unsigned)fSoftc.cmdTimeouts,
+          (unsigned)fSoftc.restarts + 1);
     mwTrace("radio restart");
+    fSoftc.restartStartMs = mwAbsMs();
+    fSoftc.restartStage = MW_RST_STAGE_IDLE;
 
     struct ieee80211com *ic = &fSoftc.ic;
 
@@ -4976,6 +7126,7 @@ ItlMw8897::mwRadioRestart()
      * was (port open, association intact) instead of degrading to closed.
      */
     hwStopServiceThread();
+    mwRestartStage(MW_RST_STAGE_QUIESCE, kIOReturnSuccess);
 
     /*
      * The restart owns the chip from here to the end of the function: it
@@ -4986,9 +7137,25 @@ ItlMw8897::mwRadioRestart()
                                     MW8897_JOIN_GATE_WAIT_MS, "restart");
     if (rgate == 0) {
         MWLOG("restart: chip gate unavailable, abandoning this attempt");
+        mwRestartStage(MW_RST_STAGE_FAILED, kIOReturnBusy);
         fSoftc.restartPending = 0;
         hwStartServiceThread();
         return;
+    }
+    /*
+     * A command-timeout trigger arrives with radioDegraded set, and hwRead()/
+     * hwWrite() refuse to touch the chip while it is set - which would make
+     * every reset method a no-op. Upstream has the same situation and simply
+     * resets the card (pci_try_reset_function), so clear the flag for the
+     * duration of the pipeline and put it back if the pipeline fails. With
+     * resetmode=4 there is no hardware reset to justify this, so that
+     * combination is left alone.
+     */
+    const bool wasDegraded = (fSoftc.radioDegraded != 0);
+    if (wasDegraded && fSoftc.resetMode != 4) {
+        fSoftc.radioDegraded = false;
+        MWLOG("restart: radio was degraded (trigger=%s), clearing it for the reset",
+              mwRstTrigName(fSoftc.restartTrig));
     }
 
     /*
@@ -4998,7 +7165,17 @@ ItlMw8897::mwRadioRestart()
      * default, and defaults to on only for resetMode 3, the one rung that can
      * actually bring the chip back. See mwFwShutdown().
      */
-    mwFwShutdown("restart");
+    {
+        const UInt32 shutOk0 = fSoftc.fwShutdowns;
+        const UInt32 shutFail0 = fSoftc.fwShutdownFails;
+        IOReturn stopRc = kIOReturnUnsupported;   /* fwshutdown=0: not attempted */
+        mwFwShutdown("restart");
+        if (fSoftc.fwShutdowns != shutOk0)
+            stopRc = kIOReturnSuccess;
+        else if (fSoftc.fwShutdownFails != shutFail0)
+            stopRc = kIOReturnError;
+        mwRestartStage(MW_RST_STAGE_STOP_FW, stopRc);
+    }
 
     /*
      * --- reset: the method is selected by resetmode (2026-11-11) ----------
@@ -5025,7 +7202,16 @@ ItlMw8897::mwRadioRestart()
      */
     IOReturn resetRc = kIOReturnError;
     const char *resetType = "cpu";
-    if (fSoftc.resetMode == 4) {
+    if (fSoftc.flr) {
+        resetType = "flr";
+        resetRc = mwFlrReset() ? kIOReturnSuccess : kIOReturnError;
+        fSoftc.cpuResetFails = 0;
+    } else if (fSoftc.resetMode == 5) {
+        resetType = "gpio rail";
+        resetRc = mwGpioRailCycle() ? kIOReturnSuccess : kIOReturnError;
+        /* The chip lost power: everything below is rebuilt from scratch. */
+        fSoftc.cpuResetFails = 0;
+    } else if (fSoftc.resetMode == 4) {
         resetType = "firmware only";
         resetRc = kIOReturnSuccess;
         MWLOG("restart: resetmode=4 - no hardware reset, relying on FUNC_SHUTDOWN "
@@ -5048,7 +7234,10 @@ ItlMw8897::mwRadioRestart()
     }
     const bool resetOk = (resetRc == kIOReturnSuccess);
     MWLOG("restart: %s reset -> 0x%08x", resetType, resetRc);
+    mwRestartStage(MW_RST_STAGE_RESET, resetRc);
     if (!resetOk) {
+        if (wasDegraded)
+            fSoftc.radioDegraded = true;    /* the chip is still not answering */
         fSoftc.resetFails++;
         MWLOG("restart: power reset FAILED (#%u of %u), interface left as it was",
               (unsigned)fSoftc.resetFails, (unsigned)MW8897_RESET_MAX_FAILS);
@@ -5063,29 +7252,20 @@ ItlMw8897::mwRadioRestart()
         mwPublishStatus();
         return;
     }
-    fSoftc.radioDegraded = false;
-    fSoftc.cmdTimeouts = 0;
-    fSoftc.rxResyncs = 0;
-    fSoftc.rxEscalations = 0;
-    fSoftc.rxWrLast = fSoftc.rxWr = 0;
-    fSoftc.rxRd = MW8897_RX_WRAP_BIT;
     /*
-     * The firmware is re-downloaded below, so its ring pointers restart from
-     * zero and the host side has to follow: leaving txWr at the pre-reset value
-     * made the first post-restart submission land in a slot the fresh firmware
-     * did not expect, and txRd would then never match again.
+     * Single recovery entry point: transport, then the firmware cookie,
+     * then a full cold init or the "firmware alive" path.  This replaces
+     * the old local reset of rx/tx phases, which was wrong for the
+     * resetmode=4 case (FUNC_SHUTDOWN but no power cycle).
      */
-    fSoftc.txWr = 0;
-    fSoftc.txRd = 0;
-    fSoftc.txBatchOpen = false;
-    fSoftc.txPending = 0;
-    fSoftc.txStallTicks = 0;
-    fSoftc.txStalled = false;
-    fSoftc.rxProgressMs = fSoftc.msNow;
-
-    bool ok = hwRadioBringUp();
-    MWLOG("restart: bring-up=%s", ok ? "ok" : "FAILED");
+    const bool ok = mwRecover(MW_REC_T_RESTART);
+    MWLOG("restart: recover=%s state=%s", ok ? "ok" : "FAILED",
+          mwRecName(fSoftc.recoveryState));
+    mwRestartStage(MW_RST_STAGE_DOWNLOAD,
+                   ok ? kIOReturnSuccess : kIOReturnNoDevice);
     if (!ok) {
+        if (wasDegraded)
+            fSoftc.radioDegraded = true;
         /*
          * The chip did not come back. Leave net80211 exactly where it was -
          * the association and the port stay as they were instead of degrading
@@ -5113,25 +7293,16 @@ ItlMw8897::mwRadioRestart()
     }
     fSoftc.resetFails = 0;
     fSoftc.cpuResetFails = 0;
+    fSoftc.wakeFails = 0;       /* the wake trigger is irrelevant now */
     fSoftc.restarts++;
 
     /* --- the chip is back: rebuild the link ------------------------------- */
-    fSoftc.assocAid = 0;
-    fSoftc.assocStatus = 0;
-    mwWpaForget();
-    mwWpaSetPort(false);
-    ieee80211_set_link_state(ic, LINK_STATE_DOWN);
-
-    hwPollEvents(true);
-    ok = hwEnableDataPath();
-    MWLOG("restart: data path=%s", ok ? "ok" : "FAILED");
-    if (ok) {
-        hwPollEvents(true);
-        hwScan();
-        MWLOG("restart: scan aps=%u", fSoftc.scanAps);
-    }
-    MWLOG("restart: %s (rx.wr=0x%x aps=%u)", ok ? "bring-up done" : "FAILED",
-          fSoftc.rxWr, fSoftc.scanAps);
+    mwRestartStage(MW_RST_STAGE_DATA_PATH, kIOReturnSuccess);
+    mwRestartStage(MW_RST_STAGE_MLME,
+                   (fSoftc.scanAps != 0) ? kIOReturnSuccess
+                                         : kIOReturnNoResources);
+    MWLOG("restart: bring-up done (rx.wr=0x%x state=%s aps=%u)",
+          fSoftc.rxWr, mwRecName(fSoftc.recoveryState), fSoftc.scanAps);
 
     fSoftc.scanDone = true;
     hwStartServiceThread();
@@ -5141,6 +7312,7 @@ ItlMw8897::mwRadioRestart()
     fSoftc.rxProgressMs = fSoftc.msNow;
     fSoftc.rxDeadS = 0;
     fSoftc.restartPending = 0;
+    mwRestartStage(MW_RST_STAGE_DONE, ok ? kIOReturnSuccess : kIOReturnError);
     mwChipPut(&fSoftc, rgate);
     mwPublishStatus();
 }
@@ -5238,6 +7410,15 @@ ItlMw8897::hwScanTask()
      * which is why no frame was ever delivered to net80211.
      */
     hwStartServiceThread();
+    if (fSoftc.flrTest && !fSoftc.flrTestDone) {
+        fSoftc.flrTestDone = 1;
+        if (fSoftc.restartEnabled) {
+            MWLOG("flr: scheduling one-shot FLR test");
+            mwStartRestart(MW_RST_TRIG_OTHER, "flr test");
+        } else {
+            MWLOG("flr: flr_test ignored (restart=0; set restart=1)");
+        }
+    }
     /* Release last: everything above touches the rings. */
     mwChipPut(&fSoftc, gate);
 }
@@ -5365,6 +7546,7 @@ ItlMw8897::hwServiceLoop()
              * sample.
              */
             if (fSoftc.frzProbeMs != 0 && fSoftc.frzProbeN < 8 &&
+                !fSoftc.resumeReinit &&
                 fSoftc.serviceStartMs != 0) {
                 if (fSoftc.frzProbeNextMs == 0)
                     fSoftc.frzProbeNextMs = fSoftc.serviceStartMs +
@@ -5392,6 +7574,7 @@ ItlMw8897::hwServiceLoop()
              * from the wedge itself.
              */
             if (fSoftc.fwDumpTestMs != 0 && !fSoftc.fwDumpTestDone &&
+                !fSoftc.resumeReinit &&
                 fSoftc.serviceStartMs != 0 &&
                 mwAbsMs() - fSoftc.serviceStartMs >= (UInt64)fSoftc.fwDumpTestMs) {
                 fSoftc.fwDumpTestDone = true;
@@ -5406,6 +7589,7 @@ ItlMw8897::hwServiceLoop()
              * read 0xE59FF01C (the vector instruction 1c f0 9f e5).
              */
             if (fSoftc.memProbeTestMs != 0 && !fSoftc.memProbeTestDone &&
+                !fSoftc.resumeReinit &&
                 fSoftc.serviceStartMs != 0 &&
                 mwAbsMs() - fSoftc.serviceStartMs >=
                     (UInt64)fSoftc.memProbeTestMs) {
@@ -5426,6 +7610,7 @@ ItlMw8897::hwServiceLoop()
              * so a transient stall is not multiplied into a pile of dumps.
              */
             if (fSoftc.frzStallSec != 0 && fSoftc.frzStallN < 2 &&
+                !fSoftc.resumeReinit &&
                 fSoftc.assocAid != 0 && fSoftc.rxFrames > 0 &&
                 fSoftc.rxProgressAbsMs != 0) {
                 const UInt64 stalledFor = mwAbsMs() - fSoftc.rxProgressAbsMs;
@@ -5456,47 +7641,122 @@ ItlMw8897::hwServiceLoop()
              * handling it here classified our own RSSI response as an
              * unsolicited completion and re-armed the mask on every stale bit.
              */
-            if (!fSoftc.cmdInFlight &&
-                (hwRead(MW8897_HOST_INT_STATUS) & MW8897_HOST_INTR_CMD_DONE))
-                mwHandleSleepConfirm();
             /*
-             * Bounded multi-round drain. A budget full of 32 descriptors is
-             * exactly what a fast AP can hand over during one 1 ms tick, and
-             * the old single round then slept before touching the ring again -
-             * half of every ring's worth sat idle until the next tick. The
-             * rounds are a fixed cap (AGENTS.md rule 11), not a spin: each
-             * round only consumes descriptors the firmware already published.
+             * Deferred resume re-init (see hwResumeInit).
+             *
+             * Upstream mwifiex_reinit_sw(): firmware -> PCIE_DESC_DETAILS ->
+             * GET_HW_SPEC -> MAC_CONTROL. hwRadioBringUp() is that whole
+             * sequence (the restart pipeline already uses it); the old wake
+             * path stopped after hwEnableDataPath(), so a re-downloaded
+             * firmware never received the ring base addresses. The first
+             * scan/assoc then made it DMA into a zero ring base and the
+             * machine hard-froze at "connecting to AP" (2026-11-22 23:21).
+             *
+             * The gate keeps the join/assoc/scan/refresh/probe threads off the
+             * chip; resumeInitActive lets this thread's own HostCmds through
+             * the resumeReinit guard. Everything else stays blocked.
              */
-            UInt32 drained = 0;
-            const UInt32 nobuf0 = fSoftc.rxNoBuf;
-            for (int round = 0; round < MW8897_RX_ROUNDS; round++) {
-                const UInt32 n = hwPollRx();
-                drained += n;
-                if (n < MW8897_MAX_TXRX_BD)
-                    break;
-                /*
-                 * Under packet-buffer pressure, one round per tick is enough:
-                 * asking for another 32 frames would only drop them (each
-                 * allocation is non-blocking now, so it returns fast, but there
-                 * is no point churning through the ring either).
-                 */
-                if (fSoftc.rxNoBuf != nobuf0)
-                    break;
+            if (fSoftc.resumeReinit &&
+                ((UInt32)mwAbsMs() - fSoftc.resumeAtMs) > 5000u) {
+                const UInt32 rgate = mwChipTake(&fSoftc, MW_GATE_BOOT, 2000,
+                                                "resume");
+                if (rgate == 0) {
+                    MWLOG("pm: resume init waiting for the chip gate (held by %s)",
+                          mwGateName(fSoftc.gateOwner));
+                } else {
+                    fSoftc.resumeInitActive = 1;
+                    MWLOG("pm: resume init on the service thread (attempt %u)",
+                          (unsigned)fSoftc.resumeTries + 1u);
+                    /*
+                     * One recovery entry point: transport (BAR restore,
+                     * memory/bus master), firmware cookie, then either the
+                     * alive path (no re-download, no phase reset) or the full
+                     * cold path (fw + rings + HW spec + MAC_CONTROL + scan).
+                     */
+                    const bool ok = mwRecover(MW_REC_T_RESUME);
+                    fSoftc.resumeInitActive = 0;
+                    if (ok) {
+                        hwWrite(MW8897_HOST_INT_MASK, MW8897_HOST_INTR_MASK);
+                        fSoftc.resumeReinit = 0;
+                        MWLOG("pm: re-init done, state=%s aps=%u",
+                              mwRecName(fSoftc.recoveryState), fSoftc.scanAps);
+                    } else if (++fSoftc.resumeTries >= 3u) {
+                        /*
+                         * Never hand a half-initialised firmware to the
+                         * association path: keep the radio down for this boot.
+                         */
+                        fSoftc.resumeReinit = 0;
+                        fSoftc.radioDegraded = true;
+                        fSoftc.scanDone = true;
+                        fSoftc.joinPending = 0;
+                        fSoftc.assocPending = 0;
+                        ieee80211_set_link_state(&fSoftc.ic, LINK_STATE_DOWN);
+                        hwWrite(MW8897_HOST_INT_MASK, MW8897_HOST_INTR_MASK);
+                        MWLOG("pm: resume re-init gave up after 3 attempts - "
+                              "radio left down");
+                    } else {
+                        MWLOG("pm: resume re-init failed, retrying next tick");
+                    }
+                    mwChipPut(&fSoftc, rgate);
+                }
             }
-            hwPollEvents(false);
-            hwAckHostInt();
+            /*
+             * P7 state machine: only runs when a feature key is on, and only
+             * with no command in flight. With all keys at 0 this is a no-op.
+             */
+            if (!fSoftc.resumeReinit && !fSoftc.cmdInFlight)
+                mwPsTick();
+            UInt32 drained = 0;
+            /*
+             * No chip access at all while a resume re-init is pending or
+             * running. The device may still be unpowered; reading
+             * HOST_INT_STATUS here on the first tick after wake is the contact
+             * that hard-froze the 2026-11-22 23:21 resume.
+             */
+            if (!fSoftc.resumeReinit) {
+                if (!fSoftc.cmdInFlight &&
+                    (hwRead(MW8897_HOST_INT_STATUS) & MW8897_HOST_INTR_CMD_DONE))
+                    mwHandleSleepConfirm();
+                /*
+                 * Bounded multi-round drain. A budget full of 32 descriptors is
+                 * exactly what a fast AP can hand over during one 1 ms tick, and
+                 * the old single round then slept before touching the ring again -
+                 * half of every ring's worth sat idle until the next tick. The
+                 * rounds are a fixed cap (AGENTS.md rule 11), not a spin: each
+                 * round only consumes descriptors the firmware already published.
+                 */
+                const UInt32 nobuf0 = fSoftc.rxNoBuf;
+                for (int round = 0; round < MW8897_RX_ROUNDS; round++) {
+                    const UInt32 n = hwPollRx();
+                    drained += n;
+                    if (n < MW8897_MAX_TXRX_BD)
+                        break;
+                    /*
+                     * Under packet-buffer pressure, one round per tick is enough:
+                     * asking for another 32 frames would only drop them (each
+                     * allocation is non-blocking now, so it returns fast, but there
+                     * is no point churning through the ring either).
+                     */
+                    if (fSoftc.rxNoBuf != nobuf0)
+                        break;
+                }
+                hwPollEvents(false);
+                hwAckHostInt();
+            }
             /*
              * Link-loss events are queued by hwPollEvents() and applied here,
              * where no command owns the chip and net80211 state can be touched.
              */
-            if (fSoftc.linkLostPending && !fSoftc.cmdInFlight)
+            if (fSoftc.linkLostPending && !fSoftc.cmdInFlight &&
+                !fSoftc.resumeReinit)
                 mwHandleLinkLost();
             /*
              * Block-Ack setup runs here, not in hwPollEvents(): it is a
              * HostCmd, and hwPollEvents is also called from hwSendCommand's
              * own wait loop.
              */
-            if (fSoftc.addbaPending && !fSoftc.cmdInFlight) {
+            if (fSoftc.addbaPending && !fSoftc.cmdInFlight &&
+                !fSoftc.resumeReinit) {
                 fSoftc.addbaPending = 0;
                 mwHandleAddba();
             }
@@ -5508,7 +7768,7 @@ ItlMw8897::hwServiceLoop()
              * this is trying to enable.
              */
             if (fSoftc.txBaOn && fSoftc.assocAid != 0 && !fSoftc.cmdInFlight &&
-                !fSoftc.txBaDead) {
+                !fSoftc.txBaDead && !fSoftc.resumeReinit) {
                 const UInt32 want = fSoftc.txTidSeen & ~fSoftc.txBaDone & 0x7u;
                 if (want != 0) {
                     UInt32 tid = 0;
@@ -5529,7 +7789,8 @@ ItlMw8897::hwServiceLoop()
              * watchdog below rebuild the link. Losing A-MPDU costs throughput;
              * a wedged firmware costs the machine.
              */
-            if (fSoftc.txBaTids != 0 && fSoftc.assocAid != 0 && !fSoftc.cmdInFlight) {
+            if (fSoftc.txBaTids != 0 && fSoftc.assocAid != 0 && !fSoftc.cmdInFlight &&
+                !fSoftc.resumeReinit) {
                 const UInt64 nowk = mwAbsMs();
                 if (fSoftc.rxProgressAbsMs != 0 && nowk >= fSoftc.rxProgressAbsMs &&
                     (nowk - fSoftc.rxProgressAbsMs) >= MW8897_TXBA_KILL_MS) {
@@ -5791,11 +8052,32 @@ ItlMw8897::hwServiceLoop()
          * adaptive tick above is trying to remove. The value shown while busy
          * is the last one measured; it does not change during a download.
          */
-        if (++fSoftc.rssiTicks >= 500) {
-            fSoftc.rssiTicks = 0;
+        /*
+         * Absolute-millisecond cadence, not ticks (2026-11-18).
+         *
+         * The service tick is 1 ms while frames flow, 4 ms when idle and 20 ms
+         * after the idle backoff introduced with fix12, so "500 ticks" stopped
+         * meaning 2 s and started meaning 2-10 s depending on load. The poll is
+         * now scheduled on the absolute clock and its interval is the tune key
+         * `rssi_ms` (0 = no poll at all). That key is the single variable of
+         * the 6-2 experiment: the RSSI command is the only periodic HostCmd
+         * left on an associated link, so if RX submission shares a resource
+         * with the command path, removing this traffic is what moves the first
+         * stall.
+         */
+        fSoftc.rssiTicks++;
+        if (fSoftc.rssiPeriodMs != 0 && fSoftc.assocAid != 0 &&
+            (mwAbsMs() - fSoftc.rssiLastMs) >= (UInt64)fSoftc.rssiPeriodMs) {
+            fSoftc.rssiLastMs = mwAbsMs();
             if (fSoftc.rxIdleTicks > 25)
                 mwRefreshRssi();
         }
+        /*
+         * Chunked ITCM scan (memscan=1): one chunk per tick while the link is
+         * quiet. Outside the RSSI block on purpose - its pacing is the absolute
+         * clock, not the poll interval.
+         */
+        mwMemScanTick();
         /*
          * PSM probe: one host-memory read per tick, no device access.
          *
@@ -6125,6 +8407,40 @@ ItlMw8897::hwServiceLoop()
          *    must not turn this into a deauth/join loop on a link the owner may
          *    be using for SSH; after the budget it is back to "reboot needed".
          */
+        /*
+         * The probe window must not outlive the block being skipped (fix14,
+         * 2026-11-19).
+         *
+         * Measured on the fix13 boot: three declarations in 108 minutes, each
+         * printed with a *short* freeze - `RX frozen 587 ms`, `RX frozen 28 ms`
+         * and `RX frozen 181 ms` - although every criterion below requires at
+         * least MW8897_DATA_LOST_MS (20 s). The mechanism:
+         *
+         *   - the window is opened only while RX has been frozen for >= 20 s;
+         *   - it is cleared by `if (!frozen) dataLostProbeMs = 0;`, which lives
+         *     *inside* this block;
+         *   - this whole block is skipped while a command, a join or an
+         *     association is pending, so the one tick where RX moved and
+         *     `frozen` was false can be missed entirely. On re-entry RX had
+         *     already stopped again 0.5 s earlier, `frozen` was true, the stale
+         *     timestamp survived, `nowd - dataLostProbeMs >= 5000` was true at
+         *     once, and `burst` had accumulated over the whole skipped interval
+         *     (41-86 submissions per minute) - hence a declaration at 28 ms of
+         *     freeze.
+         *
+         * Reset from OUTSIDE the gate, and require a fresh 20 s freeze at the
+         * moment of firing (below). Both are needed: the reset alone cannot
+         * cover a tick that is skipped, and the fresh-freeze test alone would
+         * still let the burst counter drift.
+         */
+        {
+            const bool dlEligible =
+                fSoftc.assocAid != 0 && fSoftc.enabled && !fSoftc.radioDegraded &&
+                !fSoftc.cmdInFlight && !fSoftc.joinPending && !fSoftc.assocPending &&
+                fSoftc.dataLostCount < MW8897_DATA_LOST_MAX;
+            if (!dlEligible)
+                fSoftc.dataLostProbeMs = 0;
+        }
         if (fSoftc.assocAid != 0 && fSoftc.enabled && !fSoftc.radioDegraded &&
             !fSoftc.cmdInFlight && !fSoftc.joinPending && !fSoftc.assocPending &&
             fSoftc.dataLostCount < MW8897_DATA_LOST_MAX) {
@@ -6167,7 +8483,39 @@ ItlMw8897::hwServiceLoop()
                 fSoftc.dataLostProbeMs = nowd;
                 fSoftc.dataLostProbeTx = fSoftc.txSent;
             }
-            if (frozen && fSoftc.dataLostProbeMs != 0 &&
+            /*
+             * `frozenMs >= MW8897_DATA_LOST_MS` is the fix14 guard: the window
+             * may only be judged while the freeze that opened it is still the
+             * current one. Without it a stale timestamp plus a drift-free burst
+             * counter produced a declaration at 28 ms of freeze.
+             */
+            /*
+             * fix15 (2026-11-19 23:26): the window must belong to the CURRENT
+             * freeze.
+             *
+             * fix14 added the `frozenMs >= 20 s` test and that removed the
+             * 28 ms/181 ms/587 ms declarations, but the very next reverse-control
+             * boot still declared loss with `RX frozen 20007 ms` - arithmetically
+             * impossible for a legitimate window, because the window can only
+             * open once the freeze has lasted 20 s and it must then be watched
+             * for another 5 s (so >= ~25 s of freeze). What happened instead:
+             * the window was still the one opened during an EARLIER freeze
+             * (cleared only on a tick where the block runs AND `frozen` is
+             * false, and that single tick had been skipped by the
+             * cmd/join/assoc gate), so on the new freeze the age test passed
+             * immediately and `burst` counted submissions accumulated across
+             * the whole stale interval.
+             *
+             * The invariant is therefore: the window's timestamp can never
+             * precede the start of the current freeze. `rxProgressAbsMs` is
+             * exactly that start, so requiring
+             * `dataLostProbeMs >= rxProgressAbsMs` rejects every stale window in
+             * one comparison, without moving the progress bookkeeping out of
+             * its existing block.
+             */
+            if (frozen && frozenMs >= MW8897_DATA_LOST_MS &&
+                fSoftc.dataLostProbeMs != 0 &&
+                fSoftc.dataLostProbeMs >= fSoftc.rxProgressAbsMs &&
                 (nowd - fSoftc.dataLostProbeMs) >= MW8897_DATA_LOST_PROBE_MS) {
                 const UInt32 burst = fSoftc.txSent - fSoftc.dataLostProbeTx;
                 if (burst >= MW8897_DATA_LOST_PROBE_TX) {
@@ -6217,12 +8565,10 @@ ItlMw8897::hwServiceLoop()
                 mwTrace("data link lost: rebuild");
                 /*
                  * Before anything rebuilds: the chip state as it was found.
-                 * The 0x0086 probe goes first - it is the only capture that
-                 * still works once the firmware stops serving its own dump
-                 * protocol, and it must run before the rebuild touches the
-                 * command channel.
+                 * mwFreezeCapture() now does the 0x0086 probe, the ASPM
+                 * survey, the ITCM capture and the 0xCF4 dump in that order,
+                 * so there is exactly one place that decides what a capture is.
                  */
-                mwMemProbe(reason);
                 mwFreezeCapture(reason);
                 mwHandleLinkLost();
                 /*
@@ -6248,21 +8594,12 @@ ItlMw8897::hwServiceLoop()
                     if (fSoftc.dataLostRxWrValid != 0 &&
                         fSoftc.rxWr == fSoftc.dataLostRxWr) {
                         fSoftc.dataLostEscalations++;
-                        fSoftc.restartPending = 1;
                         MWLOG("link: RX still at 0x%x after the previous rebuild - "
-                              "escalating to a firmware restart (#%u)",
-                              fSoftc.rxWr,
+                              "escalating (#%u)", fSoftc.rxWr,
                               (unsigned)fSoftc.dataLostEscalations);
                         mwTrace("escalate: fw restart");
-                        thread_t eth = NULL;
-                        if (kernel_thread_start(&ItlMw8897::hwRestartThreadEntry,
-                                                this, &eth) == KERN_SUCCESS &&
-                            eth != NULL) {
-                            thread_deallocate(eth);
-                        } else {
-                            MWLOG("restart: kernel_thread_start failed");
-                            fSoftc.restartPending = 0;
-                        }
+                        mwStartRestart(MW_RST_TRIG_DATALOSS,
+                                       "RX still frozen after the rebuild");
                     }
                     fSoftc.dataLostRxWr = fSoftc.rxWr;
                     fSoftc.dataLostRxWrValid = 1;
@@ -6365,16 +8702,30 @@ ItlMw8897::hwServiceLoop()
                  */
                 mwTrace("rx wedged");
             }
-            if (fSoftc.restartEnabled) {
-                fSoftc.restartPending = 1;
-                thread_t rth = NULL;
-                if (kernel_thread_start(&ItlMw8897::hwRestartThreadEntry, this,
-                                        &rth) == KERN_SUCCESS && rth != NULL) {
-                    thread_deallocate(rth);
-                } else {
-                    MWLOG("restart: kernel_thread_start failed");
-                    fSoftc.restartPending = 0;
-                }
+            mwStartRestart(MW_RST_TRIG_WATCHDOG, "rx wedged 30 s, TX still going");
+        }
+        /*
+         * Upstream's other two reset triggers (2026-11-20), same opt-in.
+         *
+         * mwifiex resets the card on a command timeout (cmdevt.c:935
+         * mwifiex_cmd_timeout_func calls if_ops.card_reset) and on a failed
+         * firmware wakeup (init.c:51 wakeup_timer_fn). This driver only fed the
+         * first into radioDegraded, and radioDegraded stops every chip access -
+         * a state it can never leave on its own, which is strictly worse than
+         * upstream, where the reset at least gets attempted.
+         *
+         * Guarded on resetMode != 4 for the timeout case: with no hardware
+         * reset there is nothing that could revive a dead command channel, and
+         * the pipeline would just log three failures.
+         */
+        if (fSoftc.restartEnabled && !fSoftc.restartPending &&
+            fSoftc.restarts < MW8897_MAX_RESTARTS) {
+            if (fSoftc.radioDegraded && fSoftc.resetMode != 4) {
+                mwStartRestart(MW_RST_TRIG_CMD_TIMEOUT,
+                               "command channel degraded (3 timeouts)");
+            } else if (fSoftc.wakeFails >= MW8897_WAKE_FAIL_RESET) {
+                mwStartRestart(MW_RST_TRIG_WAKE,
+                               "firmware stopped answering wakeups");
             }
         }
         /*
@@ -6616,6 +8967,15 @@ ItlMw8897::hwStartRefreshThread()
      */
     if (!MW8897_SCAN_REFRESH && fSoftc.assocAid != 0)
         return false;       /* see MW8897_SCAN_REFRESH in the header */
+    /*
+     * tune `scan_refresh=0` (2026-11-18): refuse the refresh thread outright
+     * for this boot. It already stands down while associated, but an
+     * experiment that wants "zero optional scans" should not depend on that
+     * inference - and a refused request leaves the network list alone instead
+     * of starting a sweep behind the test traffic.
+     */
+    if (fSoftc.scanRefreshOff)
+        return false;
     /*
      * Never sweep with a station associated (2026-11-06 23:04).
      *
@@ -7174,6 +9534,9 @@ ItlMw8897::mwTxKick()
 bool
 ItlMw8897::hwTxSend(const UInt8 *eth, UInt32 len, UInt8 priority)
 {
+    /* The rings are owned by the resume re-init until it finishes. */
+    if (fSoftc.resumeReinit || fSoftc.radioDegraded)
+        return false;
     if (eth == NULL || fSoftc.txRing == NULL || fSoftc.txBufs == NULL ||
         fSoftc.regs == NULL)
         return false;
@@ -7592,9 +9955,9 @@ ItlMw8897::mwStartTask()
          * (itl80211/openbsd/net80211/ieee80211_output.c:691 for the QoS path
          * and :699 for the plain path). It does NOT use ic_myaddr. Since the
          * interface is published before the firmware answers (see attach()),
-         * that source address is the placeholder <private-mac>, while the
+         * that source address is the placeholder 02:88:97:de:ad:01, while the
          * association was built by the firmware with its permanent address
-         * <private-mac>.
+         * bc:83:85:11:11:f6.
          *
          * With those two different the AP sees data frames arriving from a
          * station it never associated and silently discards them, so the DHCP
@@ -7602,8 +9965,8 @@ ItlMw8897::mwStartTask()
          * Measured on build 443a7dc8, 2026-10-29 23:27, associated to
          * SDPT-WEB:
          *
-         *   tx: onair a1=<private-mac> a2=<private-mac>
-         *       a3=<private-mac>  ic_myaddr=<private-mac>
+         *   tx: onair a1=f4:e9:75:2e:8d:e3 a2=02:88:97:de:ad:01
+         *       a3=33:33:ff:43:a6:88  ic_myaddr=bc:83:85:11:11:f6
          *
          * That line proves the adoption in hwRadioBringUp() reached ic_myaddr
          * but could not reach addr2, because encap never reads ic_myaddr.
@@ -8052,6 +10415,80 @@ ItlMw8897::mwPublishStatus()
     fSoftc.dev->setProperty("mw8897.tune",
                             (unsigned long long)(fSoftc.tuneFileSeen ? 1 : 0), 32);
     /*
+     * 6-2 / 6-3 (2026-11-18). rssi.period is the interval the boot is running
+     * with (0 = the poll is off); scan.refresh says whether the background
+     * sweep thread is allowed at all. The evt.* counters are the ones that were
+     * missing from every earlier capture: if one of them moves while RX is
+     * frozen, that event is part of the root cause.
+     */
+    fSoftc.dev->setProperty("mw8897.rssi.period",
+                            (unsigned long long)fSoftc.rssiPeriodMs, 32);
+    fSoftc.dev->setProperty("mw8897.scan.refresh",
+                            (unsigned long long)(fSoftc.scanRefreshOff ? 0 : 1), 32);
+    fSoftc.dev->setProperty("mw8897.evt.psawake",
+                            (unsigned long long)fSoftc.evtPsAwake, 32);
+    fSoftc.dev->setProperty("mw8897.evt.pssleep",
+                            (unsigned long long)fSoftc.evtPsSleep, 32);
+    fSoftc.dev->setProperty("mw8897.evt.txpause",
+                            (unsigned long long)fSoftc.evtTxPause, 32);
+    fSoftc.dev->setProperty("mw8897.evt.hsact",
+                            (unsigned long long)fSoftc.evtHsAct, 32);
+    fSoftc.dev->setProperty("mw8897.evt.rxbasync",
+                            (unsigned long long)fSoftc.evtRxbaSync, 32);
+    fSoftc.dev->setProperty("mw8897.evt.portrelease",
+                            (unsigned long long)fSoftc.evtPortRelease, 32);
+    fSoftc.dev->setProperty("mw8897.evt.wmm",
+                            (unsigned long long)fSoftc.evtWmm, 32);
+    /*
+     * P7 power management (2026-11-24). All zeros/off on a default boot; the
+     * state is numeric so a reader does not need the enum: 0 awake, 1 pending,
+     * 2 confirm, 3 sleep, 4 wake-pending, 5 recovery.
+     */
+    fSoftc.dev->setProperty("mw8897.ps.state",
+                            (unsigned long long)fSoftc.psState, 32);
+    fSoftc.dev->setProperty("mw8897.ps.transitions",
+                            (unsigned long long)fSoftc.psTransitions, 32);
+    fSoftc.dev->setProperty("mw8897.ps.events.sleep",
+                            (unsigned long long)fSoftc.psSleepEvents, 32);
+    fSoftc.dev->setProperty("mw8897.ps.events.awake",
+                            (unsigned long long)fSoftc.psAwakeEvents, 32);
+    fSoftc.dev->setProperty("mw8897.ps.events.deepawake",
+                            (unsigned long long)fSoftc.psDeepAwake, 32);
+    fSoftc.dev->setProperty("mw8897.ps.recoveries",
+                            (unsigned long long)fSoftc.psRecoveries, 32);
+    fSoftc.dev->setProperty("mw8897.hs.on",
+                            (unsigned long long)fSoftc.hsOn, 32);
+    fSoftc.dev->setProperty("mw8897.hs.suspend",
+                            (unsigned long long)fSoftc.hsSuspendOn, 32);
+    fSoftc.dev->setProperty("mw8897.hs.configured",
+                            (unsigned long long)fSoftc.hsConfigured, 32);
+    fSoftc.dev->setProperty("mw8897.hs.activated",
+                            (unsigned long long)fSoftc.hsActivated, 32);
+    fSoftc.dev->setProperty("mw8897.hs.cancelled",
+                            (unsigned long long)fSoftc.hsCancelled, 32);
+    fSoftc.dev->setProperty("mw8897.hs.actreq",
+                            (unsigned long long)fSoftc.hsActReqs, 32);
+    fSoftc.dev->setProperty("mw8897.hs.pending",
+                            (unsigned long long)fSoftc.hsActPending, 32);
+    fSoftc.dev->setProperty("mw8897.autods.on",
+                            (unsigned long long)fSoftc.autoDsOn, 32);
+    fSoftc.dev->setProperty("mw8897.autods.enables",
+                            (unsigned long long)fSoftc.autoDsEnables, 32);
+    fSoftc.dev->setProperty("mw8897.autods.awakes",
+                            (unsigned long long)fSoftc.autoDsAwakes, 32);
+    fSoftc.dev->setProperty("mw8897.autods.fails",
+                            (unsigned long long)fSoftc.autoDsFails, 32);
+    fSoftc.dev->setProperty("mw8897.psmode.on",
+                            (unsigned long long)fSoftc.psModeOn, 32);
+    fSoftc.dev->setProperty("mw8897.psmode.applied",
+                            (unsigned long long)fSoftc.psModeApplied, 32);
+    fSoftc.dev->setProperty("mw8897.psmode.enables",
+                            (unsigned long long)fSoftc.psModeEnables, 32);
+    fSoftc.dev->setProperty("mw8897.psmode.disables",
+                            (unsigned long long)fSoftc.psModeDisables, 32);
+    fSoftc.dev->setProperty("mw8897.psmode.uapsd",
+                            (unsigned long long)fSoftc.uapsdOn, 32);
+    /*
      * Firmware dump (2026-11-10). The blob is published only when a new capture
      * exists, like the freeze snapshot: reallocating up to 64 KB every 2 s would
      * be pure churn, and the userland watcher turns the hex into a .bin file
@@ -8203,6 +10640,140 @@ ItlMw8897::mwPublishStatus()
             fSoftc.dev->setProperty("mw8897.memprobe.why", fSoftc.memProbeWhy);
         fSoftc.memProbePubSeq = fSoftc.memProbeSeq;
     }
+    /*
+     * Chunked ITCM scan. The per-chunk arrays are published once per pass (2 KB
+     * of OSData every 2 s would be pointless churn); the counters are cheap.
+     */
+    if (fSoftc.memScanOn != 0) {
+        OSData *d;
+        fSoftc.dev->setProperty("mw8897.memscan.on",
+                                (unsigned long long)1, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.period",
+                                (unsigned long long)fSoftc.memScanPeriodMs, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.pass",
+                                (unsigned long long)fSoftc.memScanPass, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.words",
+                                (unsigned long long)fSoftc.memScanWords, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.stalls",
+                                (unsigned long long)fSoftc.memScanStalls, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.ok",
+                                (unsigned long long)fSoftc.memScanOk, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.fail",
+                                (unsigned long long)fSoftc.memScanFail, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.changed",
+                                (unsigned long long)fSoftc.memScanChanged, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.stablen",
+                                (unsigned long long)fSoftc.memScanStableN, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.captures",
+                                (unsigned long long)fSoftc.memScanCaptureN, 32);
+        fSoftc.dev->setProperty("mw8897.memscan.cand",
+                                (unsigned long long)fSoftc.memScanCand, 32);
+        if (fSoftc.memScanPass != 0 &&
+            fSoftc.memScanPass != fSoftc.memScanPubPass) {
+            d = OSData::withBytes(fSoftc.memScanCrc,
+                                  sizeof(fSoftc.memScanCrc));
+            if (d != NULL) {
+                fSoftc.dev->setProperty("mw8897.memscan.crc", d);
+                d->release();
+            }
+            d = OSData::withBytes(fSoftc.memScanStable,
+                                  sizeof(fSoftc.memScanStable));
+            if (d != NULL) {
+                fSoftc.dev->setProperty("mw8897.memscan.stable", d);
+                d->release();
+            }
+            fSoftc.memScanPubPass = fSoftc.memScanPass;
+        }
+        if (fSoftc.memScanCandChunk != 0xFFFFFFFFu) {
+            /*
+             * One chunk that had been stable and then moved: old and new words,
+             * so the "which words changed" answer is readable from ioreg alone.
+             */
+            d = OSData::withBytes(fSoftc.memScanCandBase,
+                                  sizeof(fSoftc.memScanCandBase));
+            if (d != NULL) {
+                fSoftc.dev->setProperty("mw8897.memscan.candbase", d);
+                d->release();
+            }
+            d = OSData::withBytes(fSoftc.memScanCandVal,
+                                  sizeof(fSoftc.memScanCandVal));
+            if (d != NULL) {
+                fSoftc.dev->setProperty("mw8897.memscan.candval", d);
+                d->release();
+            }
+            fSoftc.dev->setProperty("mw8897.memscan.candchunk",
+                                    (unsigned long long)fSoftc.memScanCandChunk,
+                                    32);
+        }
+    }
+    /*
+     * PCIe link power state, read-only (mwAspmSurvey). `aspm` is Link Control
+     * bits 1:0 (0 off, 1 L0s, 2 L1, 3 both); `l1ss` is 0xFFFFFFFF when the L1
+     * substates capability is absent, otherwise its control word (bit0
+     * PCIPM-L1.2, bit1 ASPM-L1.1, bit2 ASPM-L1.2).
+     */
+    if (fSoftc.aspmSurveyN != 0) {
+        fSoftc.dev->setProperty("mw8897.aspm.surveys",
+                                (unsigned long long)fSoftc.aspmSurveyN, 32);
+        fSoftc.dev->setProperty("mw8897.aspm.lnkcap",
+                                (unsigned long long)fSoftc.aspmDevLnkCap, 32);
+        fSoftc.dev->setProperty("mw8897.aspm.lnkctl",
+                                (unsigned long long)fSoftc.aspmDevLnkCtl, 32);
+        fSoftc.dev->setProperty("mw8897.aspm.lnksta",
+                                (unsigned long long)fSoftc.aspmDevLnkSta, 32);
+        fSoftc.dev->setProperty("mw8897.aspm.lnkctl2",
+                                (unsigned long long)fSoftc.aspmDevLnkCtl2, 32);
+        fSoftc.dev->setProperty("mw8897.gpio.sbrg",
+                                (unsigned long long)fSoftc.gpioSbrg, 32);
+        fSoftc.dev->setProperty("mw8897.gpio.p12",
+                                (unsigned long long)fSoftc.gpioP12, 32);
+        fSoftc.dev->setProperty("mw8897.gpio.p15",
+                                (unsigned long long)fSoftc.gpioP15, 32);
+        fSoftc.dev->setProperty("mw8897.gpio.ok",
+                                (unsigned long long)fSoftc.gpioOk, 32);
+        fSoftc.dev->setProperty("mw8897.gpio.cycles",
+                                (unsigned long long)fSoftc.gpioCycles, 32);
+        fSoftc.dev->setProperty("mw8897.aspm.devcap2",
+                                (unsigned long long)fSoftc.aspmDevCap2, 32);
+        fSoftc.dev->setProperty("mw8897.aspm.l1sscap",
+                                (unsigned long long)fSoftc.aspmL1ssCap, 32);
+        fSoftc.dev->setProperty("mw8897.aspm.l1ssctl",
+                                (unsigned long long)fSoftc.aspmL1ssCtl, 32);
+        fSoftc.dev->setProperty("mw8897.aspm.parent.lnkctl",
+                                (unsigned long long)fSoftc.aspmParentLnkCtl,
+                                32);
+        fSoftc.dev->setProperty("mw8897.aspm.parent.l1ssctl",
+                                (unsigned long long)fSoftc.aspmParentL1ssCtl,
+                                32);
+    }
+    fSoftc.dev->setProperty("mw8897.aspm.fix",
+                            (unsigned long long)fSoftc.aspmFixed, 32);
+    fSoftc.dev->setProperty("mw8897.aspm.parent.on",
+                            (unsigned long long)fSoftc.aspmParentOnly, 32);
+    fSoftc.dev->setProperty("mw8897.aspm.parent.fix",
+                            (unsigned long long)fSoftc.aspmParentFixed, 32);
+    /*
+     * Recovery pipeline: where the last attempt stopped. Stages follow the
+     * upstream names (quiesce -> stop-fw -> reset -> download -> data-path ->
+     * mlme -> done/failed), so "the chip came back but the station never
+     * rejoined" is distinguishable from "the reset did nothing".
+     */
+    if (fSoftc.restartStage != 0 || fSoftc.restarts != 0) {
+        fSoftc.dev->setProperty("mw8897.restart.stage",
+                                (unsigned long long)fSoftc.restartStage, 32);
+        fSoftc.dev->setProperty("mw8897.restart.stage.name",
+                                mwRstStageName(fSoftc.restartStage));
+        fSoftc.dev->setProperty("mw8897.restart.stage.rc",
+                                (unsigned long long)fSoftc.restartRc, 32);
+        fSoftc.dev->setProperty("mw8897.restart.stage.ms",
+                                (unsigned long long)fSoftc.restartStageMs, 32);
+        fSoftc.dev->setProperty("mw8897.restart.trigger",
+                                mwRstTrigName(fSoftc.restartTrig));
+    }
+    fSoftc.dev->setProperty("mw8897.wake.fails",
+                            (unsigned long long)fSoftc.wakeFails, 32);
+    fSoftc.dev->setProperty("mw8897.cmd.mismatch",
+                            (unsigned long long)fSoftc.cmdMismatch, 32);
     /* Joins that skipped their rescan because the boot scan already had the
      * target (fast join). */
     fSoftc.dev->setProperty("mw8897.join.reused",
@@ -8300,12 +10871,30 @@ mwTuneValue(const char *buf, const char *key, UInt32 dflt)
         if (*p != '#' && (UInt32)(eol - p) > keyLen + 1 &&
             strncmp(p, key, keyLen) == 0 && p[keyLen] == '=') {
             const char *q = p + keyLen + 1;
+            /*
+             * Decimal, or 0x-prefixed hex (2026-11-21, for address-shaped
+             * keys such as memscan_base). Existing keys are unaffected: a
+             * value that does not start with 0x is parsed exactly as before.
+             */
+            bool hex = false;
+            if (q + 1 < eol && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+                hex = true;
+                q += 2;
+            }
             UInt32 v = 0;
             bool any = false;
-            while (q < eol && *q >= '0' && *q <= '9') {
-                v = v * 10u + (UInt32)(*q - '0');
+            for (; q < eol; q++) {
+                UInt32 d;
+                if (*q >= '0' && *q <= '9')
+                    d = (UInt32)(*q - '0');
+                else if (hex && *q >= 'a' && *q <= 'f')
+                    d = (UInt32)(*q - 'a' + 10);
+                else if (hex && *q >= 'A' && *q <= 'F')
+                    d = (UInt32)(*q - 'A' + 10);
+                else
+                    break;
+                v = hex ? (v << 4) | d : v * 10u + d;
                 any = true;
-                q++;
             }
             return any ? v : dflt;
         }
@@ -8482,6 +11071,46 @@ ItlMw8897::mwReReadBootArgs()
      */
     UInt32 memProbe = 0, memProbeTest = 0;
     /*
+     * Chunked ITCM scan (2026-11-20): memscan=1 turns the 16-word probe into a
+     * pass over the whole 64 KB ITCM the healthy dump covers. memscan_period
+     * is the gap between passes, memscan_capture the wall budget of the pass a
+     * declared loss triggers, memscan_dump how many changed chunks get printed,
+     * memscan_stable how many quiet passes make a chunk a candidate. All off by
+     * default: it issues commands, and should only run because someone asked.
+     */
+    UInt32 memScan = 0, memScanPeriod = 300000, memScanCapture = 15000;
+    UInt32 memScanDump = 4, memScanStable = 2;
+    /*
+     * memscan_base selects the 64 KB window the scan walks. 0 = ITCM (the
+     * vector table up), any other value = that byte address, e.g. 0x04000000
+     * for the DRAM area the firmware's pointers keep naming (2026-11-21).
+     */
+    UInt32 memScanBase = MW_MEMSCAN_BASE;
+    /*
+     * memscan_window / memscan_gap: read this many words, then pause this many
+     * milliseconds. Defaults reproduce the continuous full-window scan; for a
+     * suspicious region use 256 / 1000 (2026-11-21: 16k consecutive reads at
+     * 0x04000000 killed the command CPU).
+     */
+    UInt32 memScanWindow = 0, memScanGap = 0;
+    /* memscan_words: words per pass (default the whole 64 KB window). */
+    UInt32 memScanWords = MW_MEMSCAN_CHUNKS * MW_MEMSCAN_CHUNK_WORDS;
+    /*
+     * ptrflush=0 restores the pre-2026-11-20 publish path (no read-back after
+     * the pointer write); aspmsurvey=0 turns off the read-only link-survey
+     * logging. Both default to 1: the read-back is upstream's own mitigation
+     * and the survey only reads config space.
+     */
+    UInt32 ptrFlush = 1, aspmSurvey = 1, aspmFix = 0;   /* aspm_fix default OFF: see mwAspmQuiesce */
+    /* aspm_parent=1: E4, clear L1.1|L1.2 only on the immediate parent. */
+    UInt32 aspmParent = 0;
+    /* Boot-only rail experiment; default off. See mwGpioRailTest(). */
+    UInt32 railTest = 0;
+    /* Test-only ACPI D3cold request (mwifiex quirk equivalent). */
+    UInt32 d3cold = 0;
+    /* PCIe FLR reset method / one-shot post-boot test. */
+    UInt32 flr = 0, flrTest = 0;
+    /*
      * frzstall=<s>: independent RX-freeze trigger for diagnostic captures. The
      * production watchdog needs submissions to notice a dead link, and a wedged
      * RX stops TX too, so the wedge that actually matters can go unnoticed for
@@ -8497,6 +11126,31 @@ ItlMw8897::mwReReadBootArgs()
      * answers slowly stops showing up (default 60 ms active, 120 ms DFS).
      */
     UInt32 fastJoin = 1, dwellMs = 0;
+    /*
+     * RX-stall discriminator (2026-11-18, task 6-2).
+     *
+     * On an associated link the HAL already refuses to scan (see
+     * hwStartRefreshThread), so the only periodic host->firmware traffic left
+     * is the RSSI poll. `rssi_ms` moves or removes it without a rebuild:
+     *   0      -> never poll (the strongest form of "does the command channel
+     *             perturb RX submission?");
+     *   30000  -> one poll every 30 s (keeps the signal readout alive);
+     *   unset  -> 2000, the historical ~2 s cadence.
+     * `scan_refresh=0` additionally turns the background-refresh thread off for
+     * the same boot, so a single boot can be run with zero optional scans.
+     *
+     * Both are tune-first (file beats boot-arg), like every other experiment
+     * knob: one binary, one file write, one reboot.
+     */
+    UInt32 rssiMs = 2000, scanRefresh = 1;
+    /*
+     * P7 power management (2026-11-24). All five keys default to 0, so the
+     * binary behaves exactly like 830bb4f3 until an experiment asks for one
+     * feature. hs_suspend is separate from hs on purpose: configuring Host
+     * Sleep is harmless, but sending it from the suspend callback changes the
+     * S4 path that was verified on 2026-11-23, so that step needs its own key.
+     */
+    UInt32 hs = 0, hsSuspend = 0, autoDs = 0, psMode = 0, uapsd = 0;
     PE_parse_boot_argn("mw8897.re_batch", &batch, sizeof(batch));
     PE_parse_boot_argn("mw8897.re_psmode", &ps, sizeof(ps));
     PE_parse_boot_argn("mw8897.re_chanregion", &chan, sizeof(chan));
@@ -8522,6 +11176,34 @@ ItlMw8897::mwReReadBootArgs()
      */
     PE_parse_boot_argn("mw8897.restart", &restart, sizeof(restart));
     PE_parse_boot_argn("mw8897.pmcsrforce", &pmcsrForce, sizeof(pmcsrForce));
+    /* Parsed before the tune block, so a tune-file key still wins. */
+    PE_parse_boot_argn("mw8897.memscan", &memScan, sizeof(memScan));
+    PE_parse_boot_argn("mw8897.memscan_period", &memScanPeriod,
+                       sizeof(memScanPeriod));
+    PE_parse_boot_argn("mw8897.memscan_capture", &memScanCapture,
+                       sizeof(memScanCapture));
+    PE_parse_boot_argn("mw8897.memscan_dump", &memScanDump, sizeof(memScanDump));
+    PE_parse_boot_argn("mw8897.memscan_stable", &memScanStable,
+                       sizeof(memScanStable));
+    PE_parse_boot_argn("mw8897.memscan_base", &memScanBase, sizeof(memScanBase));
+    PE_parse_boot_argn("mw8897.memscan_window", &memScanWindow,
+                       sizeof(memScanWindow));
+    PE_parse_boot_argn("mw8897.memscan_gap", &memScanGap, sizeof(memScanGap));
+    PE_parse_boot_argn("mw8897.memscan_words", &memScanWords,
+                       sizeof(memScanWords));
+    PE_parse_boot_argn("mw8897.ptrflush", &ptrFlush, sizeof(ptrFlush));
+    PE_parse_boot_argn("mw8897.aspm_fix", &aspmFix, sizeof(aspmFix));
+    PE_parse_boot_argn("mw8897.aspm_parent", &aspmParent, sizeof(aspmParent));
+    PE_parse_boot_argn("mw8897.rail_test", &railTest, sizeof(railTest));
+    PE_parse_boot_argn("mw8897.d3cold", &d3cold, sizeof(d3cold));
+    PE_parse_boot_argn("mw8897.flr", &flr, sizeof(flr));
+    PE_parse_boot_argn("mw8897.flr_test", &flrTest, sizeof(flrTest));
+    PE_parse_boot_argn("mw8897.hs", &hs, sizeof(hs));
+    PE_parse_boot_argn("mw8897.hs_suspend", &hsSuspend, sizeof(hsSuspend));
+    PE_parse_boot_argn("mw8897.auto_ds", &autoDs, sizeof(autoDs));
+    PE_parse_boot_argn("mw8897.ps_mode", &psMode, sizeof(psMode));
+    PE_parse_boot_argn("mw8897.uapsd", &uapsd, sizeof(uapsd));
+    PE_parse_boot_argn("mw8897.aspmsurvey", &aspmSurvey, sizeof(aspmSurvey));
     /*
      * Runtime knobs, file first-class (2026-11-10). The tune file overrides the
      * boot-arg, not the other way round: an experiment then costs a file write
@@ -8569,9 +11251,39 @@ ItlMw8897::mwReReadBootArgs()
         /* HostCmd 0x0086 firmware-memory probe: see mwMemProbe. */
         memProbe     = mwTuneValue(tune, "memprobe", memProbe);
         memProbeTest = mwTuneValue(tune, "memprobetest", memProbeTest);
+        /* Chunked ITCM scan: see mwMemScanTick. */
+        memScan        = mwTuneValue(tune, "memscan", memScan);
+        memScanPeriod  = mwTuneValue(tune, "memscan_period", memScanPeriod);
+        memScanCapture = mwTuneValue(tune, "memscan_capture", memScanCapture);
+        memScanDump    = mwTuneValue(tune, "memscan_dump", memScanDump);
+        memScanStable  = mwTuneValue(tune, "memscan_stable", memScanStable);
+        memScanBase    = mwTuneValue(tune, "memscan_base", memScanBase);
+        memScanWindow  = mwTuneValue(tune, "memscan_window", memScanWindow);
+        memScanGap     = mwTuneValue(tune, "memscan_gap", memScanGap);
+        memScanWords   = mwTuneValue(tune, "memscan_words", memScanWords);
+        ptrFlush       = mwTuneValue(tune, "ptrflush", ptrFlush);
+        aspmSurvey     = mwTuneValue(tune, "aspmsurvey", aspmSurvey);
+        aspmFix        = mwTuneValue(tune, "aspm_fix", aspmFix);
+        aspmParent     = mwTuneValue(tune, "aspm_parent", aspmParent);
+        railTest       = mwTuneValue(tune, "rail_test", railTest);
+        d3cold         = mwTuneValue(tune, "d3cold", d3cold);
+        flr            = mwTuneValue(tune, "flr", flr);
+        flrTest        = mwTuneValue(tune, "flr_test", flrTest);
+        /* RX-stall discriminator: see the declarations above. */
+        rssiMs      = mwTuneValue(tune, "rssi_ms", rssiMs);
+        scanRefresh = mwTuneValue(tune, "scan_refresh", scanRefresh);
+        /* P7: every feature has its own key and stays off unless asked for. */
+        hs          = mwTuneValue(tune, "hs", hs);
+        hsSuspend   = mwTuneValue(tune, "hs_suspend", hsSuspend);
+        autoDs      = mwTuneValue(tune, "auto_ds", autoDs);
+        psMode      = mwTuneValue(tune, "ps_mode", psMode);
+        uapsd       = mwTuneValue(tune, "uapsd", uapsd);
     }
     PE_parse_boot_argn("mw8897.fast_join", &fastJoin, sizeof(fastJoin));
     PE_parse_boot_argn("mw8897.scan_dwell", &dwellMs, sizeof(dwellMs));
+    /* Parsed before the tune block: the tune file wins, as everywhere else. */
+    PE_parse_boot_argn("mw8897.rssi_ms", &rssiMs, sizeof(rssiMs));
+    PE_parse_boot_argn("mw8897.scan_refresh", &scanRefresh, sizeof(scanRefresh));
 
     fSoftc.htSelfIe    = (htSelf != 0);
     fSoftc.htCfg       = (htCfg != 0);
@@ -8591,8 +11303,92 @@ ItlMw8897::mwReReadBootArgs()
     fSoftc.memProbeOn = (memProbe != 0);
     fSoftc.memProbeTestMs = (memProbeTest >= 1000u && memProbeTest <= 1800000u)
                             ? memProbeTest : 0;
+    /*
+     * Chunked ITCM scan. 10 s .. 1 h between passes; a capture pass is capped
+     * at 60 s because it runs before the link rebuild; memscan_dump is capped
+     * at the 8 slots the log path uses; a chunk is a candidate once it has
+     * been unchanged for memscan_stable passes (2 = unchanged in three).
+     */
+    fSoftc.memScanOn = (memScan != 0);
+    fSoftc.memScanPeriodMs =
+        (memScanPeriod >= 10000u && memScanPeriod <= 3600000u)
+        ? memScanPeriod : 300000u;
+    fSoftc.memScanCaptureMs =
+        (memScanCapture >= 1000u && memScanCapture <= 60000u)
+        ? memScanCapture : 15000u;
+    fSoftc.memScanDump = (memScanDump >= 1u && memScanDump <= 8u)
+                         ? memScanDump : 4u;
+    fSoftc.memScanStableMin = (memScanStable >= 1u && memScanStable <= 16u)
+                              ? memScanStable : 2u;
+    /* 64 KB window: the base must be word aligned and leave room for it. */
+    fSoftc.memScanBase = ((memScanBase & 3u) == 0 && memScanBase <= 0xFFFE0000u)
+                         ? memScanBase : MW_MEMSCAN_BASE;
+    fSoftc.memScanBaseBad = 0;
+    /*
+     * 0 = no windowing (one continuous pass). Otherwise a multiple of the
+     * 64-word chunk, at most the whole 64 KB window.
+     */
+    fSoftc.memScanWindow = (memScanWindow >= MW_MEMSCAN_CHUNK_WORDS &&
+                            memScanWindow <= MW_MEMSCAN_CHUNKS *
+                                             MW_MEMSCAN_CHUNK_WORDS &&
+                            (memScanWindow % MW_MEMSCAN_CHUNK_WORDS) == 0)
+                           ? memScanWindow : 0;
+    fSoftc.memScanGapMs = (memScanGap <= 10000u) ? memScanGap : 0;
+    fSoftc.memScanPauseUntil = 0;
+    fSoftc.memScanPassFails = 0;
+    /*
+     * Words per pass, as a chunk count. 2026-11-22: 0x04000000 answers reads
+     * up to 0x04007fff and the firmware dies at the first read past it, so the
+     * window needs to stop at 8192 words instead of walking the full 64 KB.
+     */
+    fSoftc.memScanChunks =
+        (memScanWords >= MW_MEMSCAN_CHUNK_WORDS &&
+         memScanWords <= MW_MEMSCAN_CHUNKS * MW_MEMSCAN_CHUNK_WORDS &&
+         (memScanWords % MW_MEMSCAN_CHUNK_WORDS) == 0)
+        ? (memScanWords / MW_MEMSCAN_CHUNK_WORDS)
+        : MW_MEMSCAN_CHUNKS;
+    fSoftc.memScanChunk = 0;
+    fSoftc.memScanPass = 0;
+    fSoftc.memScanLogged = 0;
+    fSoftc.memScanStartMs = 0;
+    fSoftc.memScanNextMs = 0;          /* first pass starts once the link is idle */
+    fSoftc.memScanCandChunk = 0xFFFFFFFFu;
+    fSoftc.memScanPubPass = 0;
+    fSoftc.ptrFlush = (ptrFlush != 0);
+    fSoftc.aspmSurveyOff = (aspmSurvey == 0) ? 1u : 0u;
+    fSoftc.aspmFix = (aspmFix != 0);
+    fSoftc.aspmParentOnly = (aspmParent != 0);
+    fSoftc.aspmParentFixed = 0;
+    fSoftc.railTest = (railTest != 0);
+    fSoftc.d3coldTest = (d3cold != 0);
+    fSoftc.flr = (flr != 0);
+    fSoftc.flrTest = (flrTest != 0);
+    fSoftc.aspmL1ssCap = 0xFFFFFFFFu;
+    fSoftc.aspmL1ssCtl = 0xFFFFFFFFu;
+    fSoftc.aspmParentL1ssCtl = 0xFFFFFFFFu;
     fSoftc.fastJoin    = (fastJoin != 0);
     fSoftc.scanDwellMs = (dwellMs >= 30 && dwellMs <= 500) ? dwellMs : 0;
+    /*
+     * rssi_ms: 0 is meaningful (off), so it is not clamped away; anything
+     * above one hour is a typo and falls back to the 2 s default. The first
+     * poll after association is due immediately (rssiLastMs == 0), which is
+     * the pre-2026-11-18 behaviour.
+     */
+    fSoftc.rssiPeriodMs   = (rssiMs <= 3600000u) ? rssiMs : 2000u;
+    fSoftc.rssiLastMs     = 0;
+    fSoftc.scanRefreshOff = (scanRefresh == 0) ? 1u : 0u;
+    /*
+     * P7: these keys only arm the feature. Nothing is sent from here; the
+     * association / service paths below act on the flags, so a boot with all
+     * five zero never reaches the new command builders.
+     */
+    fSoftc.hsOn        = (hs != 0) ? 1u : 0u;
+    fSoftc.hsSuspendOn = (hsSuspend != 0) ? 1u : 0u;
+    fSoftc.autoDsOn    = (autoDs != 0) ? 1u : 0u;
+    fSoftc.psModeOn    = (psMode != 0) ? 1u : 0u;
+    fSoftc.uapsdOn     = (uapsd != 0) ? 1u : 0u;
+    fSoftc.psState     = MW_PS_AWAKE;
+    fSoftc.psModeApplied = 0;
     fSoftc.reBatch      = (batch != 0);
     fSoftc.rePsMode     = fSoftc.reBatch && (ps != 0);
     fSoftc.reChanRegion = fSoftc.reBatch && (chan != 0);
@@ -8622,7 +11418,11 @@ ItlMw8897::mwReReadBootArgs()
     MWLOG("re: batch=%d ps=%d chanregion=%d evtbd=%u desc36=%d probe=%d ht_self=%d "
           "ht_cfg=%d wmm=%d fast_join=%d dwell=%u rxba=%u rxauto=%d frzprobe=%u "
           "tune=%d fwdump=%u fwdumptest=%u frzstall=%u resetmode=%u fwshutdown=%d "
-          "memprobe=%d restart=%d pmcsrforce=%d",
+          "memprobe=%d restart=%d pmcsrforce=%d rssi_ms=%u scan_refresh=%d "
+          "memscan=%d memscan_period=%u memscan_capture=%u memscan_dump=%u "
+          "memscan_stable=%u memscan_base=0x%08x memscan_window=%u "
+          "memscan_gap=%u memscan_words=%u ptrflush=%d aspmsurvey=%d "
+          "hs=%d hs_suspend=%d auto_ds=%d ps_mode=%d uapsd=%d aspm_parent=%d",
           /* The values below are AFTER the tune-file overrides, so this line is
            * the record of what the boot actually ran with. */
           (int)fSoftc.reBatch, (int)fSoftc.rePsMode, (int)fSoftc.reChanRegion,
@@ -8634,7 +11434,18 @@ ItlMw8897::mwReReadBootArgs()
           (unsigned)fSoftc.fwDumpBudget, (unsigned)fSoftc.fwDumpTestMs,
           (unsigned)fSoftc.frzStallSec, (unsigned)fSoftc.resetMode,
           (int)fSoftc.fwShutdownOn, (int)fSoftc.memProbeOn,
-          (int)fSoftc.restartEnabled, (int)fSoftc.pmcsrForce);
+          (int)fSoftc.restartEnabled, (int)fSoftc.pmcsrForce,
+          (unsigned)fSoftc.rssiPeriodMs, (int)(fSoftc.scanRefreshOff == 0),
+          (int)fSoftc.memScanOn, (unsigned)fSoftc.memScanPeriodMs,
+          (unsigned)fSoftc.memScanCaptureMs, (unsigned)fSoftc.memScanDump,
+          (unsigned)fSoftc.memScanStableMin, fSoftc.memScanBase,
+          (unsigned)fSoftc.memScanWindow, (unsigned)fSoftc.memScanGapMs,
+          (unsigned)(fSoftc.memScanChunks * MW_MEMSCAN_CHUNK_WORDS),
+          (int)fSoftc.ptrFlush,
+          (int)(fSoftc.aspmSurveyOff == 0),
+          (int)fSoftc.hsOn, (int)fSoftc.hsSuspendOn,
+          (int)fSoftc.autoDsOn, (int)fSoftc.psModeOn, (int)fSoftc.uapsdOn,
+          (int)fSoftc.aspmParentOnly);
 }
 
 /*
@@ -8738,6 +11549,8 @@ ItlMw8897::mwHandleSleepConfirm()
             IODelay(20);
         }
         fSoftc.psSleepCfm++;
+        if (fSoftc.hsOn || fSoftc.autoDsOn || fSoftc.psModeOn)
+            mwPsSetState(MW_PS_SLEEP, "0x80e4 confirm");
         if (fSoftc.psSleepCfm <= 5 || (fSoftc.psSleepCfm % 100) == 0)
             MWLOG("psm: sleep confirm #%u (cookie=0x%08x), host int re-armed",
                   (unsigned)fSoftc.psSleepCfm, seen);
@@ -8826,6 +11639,346 @@ ItlMw8897::mwReDisablePs()
     return true;
 }
 
+/* ------------------------------------------------------------------ */
+/* P7 power management (2026-11-24)                                   */
+/*                                                                    */
+/* A deliberately small port of mwifiex's firmware power state: the    */
+/* host-side cookie/wake primitives already exist (mwWakeCard,         */
+/* mwFwAsleep, mwHandleSleepConfirm); this layer adds the state, the   */
+/* Host Sleep commands, Auto Deep Sleep and 802.11 PS, all behind tune */
+/* keys that default to 0. With every key at 0 mwPsTick/mwPsEvent are  */
+/* no-ops and the only PS traffic remains mwReDisablePs().             */
+/* ------------------------------------------------------------------ */
+
+static const char *
+mwPsName(UInt32 state)
+{
+    switch (state) {
+    case MW_PS_AWAKE:             return "awake";
+    case MW_PS_SLEEP_PENDING:     return "sleep-pending";
+    case MW_PS_SLEEP_CONFIRM:     return "sleep-confirm";
+    case MW_PS_SLEEP:             return "sleep";
+    case MW_PS_WAKE_PENDING:      return "wake-pending";
+    case MW_PS_RECOVERY_REQUIRED: return "recovery";
+    default:                      return "?";
+    }
+}
+
+void
+ItlMw8897::mwPsSetState(UInt32 state, const char *why)
+{
+    bool changed = false;
+    if (fSoftc.psLock != NULL)
+        IOLockLock(fSoftc.psLock);
+    if (fSoftc.psState != state) {
+        fSoftc.psState = state;
+        fSoftc.psStateMs = mwAbsMs();
+        fSoftc.psTransitions++;
+        changed = true;
+    }
+    if (fSoftc.psLock != NULL)
+        IOLockUnlock(fSoftc.psLock);
+    if (changed && (fSoftc.psTransitions <= 8 ||
+                    (fSoftc.psTransitions & 0x3f) == 0))
+        MWLOG("psm: state=%s (%s)", mwPsName(state), why ? why : "?");
+}
+
+void
+ItlMw8897::mwPsReset(const char *why)
+{
+    if (fSoftc.psLock != NULL)
+        IOLockLock(fSoftc.psLock);
+    fSoftc.psState = MW_PS_AWAKE;
+    fSoftc.psStateMs = mwAbsMs();
+    fSoftc.hsConfigured = 0;
+    fSoftc.hsActivated = 0;
+    fSoftc.hsActPending = 0;
+    fSoftc.psModeApplied = 0;
+    fSoftc.autoDsEnables = 0;
+    fSoftc.autoDsFails = 0;
+    if (fSoftc.psLock != NULL)
+        IOLockUnlock(fSoftc.psLock);
+    if (fSoftc.hsOn || fSoftc.autoDsOn || fSoftc.psModeOn)
+        MWLOG("psm: reset to awake (%s) hs=%u auto_ds=%u ps_mode=%u",
+              why ? why : "?", (unsigned)fSoftc.hsOn,
+              (unsigned)fSoftc.autoDsOn, (unsigned)fSoftc.psModeOn);
+}
+
+/*
+ * Event bookkeeping. Called from hwPollEvents() with no command in flight;
+ * the actual command work (HS activate) is queued for mwPsTick() because the
+ * event drain also runs inside hwSendCommand()'s wait loop.
+ */
+void
+ItlMw8897::mwPsEvent(UInt32 eid)
+{
+    switch (eid) {
+    case 0x00a:                     /* EVENT_PS_AWAKE */
+        fSoftc.psAwakeEvents++;
+        if (!fSoftc.psModeOn && !fSoftc.autoDsOn)
+            break;
+        mwPsSetState(MW_PS_AWAKE, "PS_AWAKE");
+        break;
+    case 0x00b:                     /* EVENT_PS_SLEEP */
+        fSoftc.psSleepEvents++;
+        if (!fSoftc.psModeOn && !fSoftc.autoDsOn)
+            break;
+        if (fSoftc.psState == MW_PS_AWAKE)
+            mwPsSetState(MW_PS_SLEEP_PENDING, "PS_SLEEP");
+        break;
+    case 0x010:                     /* EVENT_DEEP_SLEEP_AWAKE */
+        fSoftc.psDeepAwake++;
+        fSoftc.autoDsAwakes++;
+        if (fSoftc.autoDsOn)
+            mwPsSetState(MW_PS_AWAKE, "DEEP_SLEEP_AWAKE");
+        break;
+    case 0x047:                     /* EVENT_HS_ACT_REQ */
+        fSoftc.hsActReqs++;
+        if (fSoftc.hsOn && !fSoftc.hsActivated)
+            fSoftc.hsActPending = 1;
+        break;
+    default:
+        break;
+    }
+}
+
+/*
+ * Service-thread work. Runs with no HostCmd in flight (the caller checks),
+ * so it is the only place that may turn a queued event into a command.
+ */
+void
+ItlMw8897::mwPsTick()
+{
+    if (!fSoftc.hsOn && !fSoftc.autoDsOn && !fSoftc.psModeOn)
+        return;
+    if (fSoftc.resumeReinit || fSoftc.cmdInFlight || fSoftc.radioDegraded)
+        return;
+
+    if (fSoftc.hsActPending) {
+        fSoftc.hsActPending = 0;
+        (void)mwHsActivate();
+    }
+
+    /*
+     * Auto Deep Sleep is enabled once per association, after the firmware link
+     * exists. A failure is not retried every tick: one attempt, then the flag
+     * stays cold until the next association resets it.
+     */
+    if (fSoftc.autoDsOn && fSoftc.assocAid != 0 &&
+        fSoftc.autoDsEnables == 0 && fSoftc.autoDsFails == 0)
+        (void)mwAutoDsSet(true);
+
+    /*
+     * 802.11 PS follows net80211's F_PMGTON. The HAL only translates the flag;
+     * it never decides on its own when to sleep (design §5.2).
+     */
+    if (fSoftc.psModeOn && fSoftc.assocAid != 0) {
+        const UInt32 want =
+            (fSoftc.ic.ic_flags & IEEE80211_F_PMGTON) ? 1u : 0u;
+        if (want != fSoftc.psModeApplied)
+            (void)mwPsModeSet(want != 0);
+    }
+
+    /*
+     * Sleep confirmation: firmware announced PS_SLEEP and no command owns the
+     * chip. Write CPU_INTR_SLEEP_CFM_DONE once, then wait for the cookie in
+     * the tick below. This is mwifiex_check_ps_cond()'s sequence.
+     */
+    if (fSoftc.psState == MW_PS_SLEEP_PENDING && fSoftc.cmdInFlight == 0) {
+        hwWrite(MW8897_CPU_INT_EVENT, MW8897_CPU_INTR_SLEEP_CFM_DONE);
+        mwPsSetState(MW_PS_SLEEP_CONFIRM, "sleep confirm written");
+    }
+
+    if (fSoftc.psState == MW_PS_SLEEP_CONFIRM) {
+        const UInt64 age = mwAbsMs() - fSoftc.psStateMs;
+        if (age >= 2000u) {
+            MWLOG("psm: sleep confirm timed out after %u ms, waking",
+                  (unsigned)age);
+            if (mwWakeCard()) {
+                mwPsSetState(MW_PS_AWAKE, "confirm timeout, wake ok");
+            } else {
+                fSoftc.psRecoveries++;
+                mwPsSetState(MW_PS_RECOVERY_REQUIRED,
+                             "confirm timeout, wake failed");
+                MWLOG("psm: firmware did not wake; PS stays off for this boot");
+                fSoftc.psModeOn = 0;
+                fSoftc.autoDsOn = 0;
+            }
+        }
+    }
+}
+
+/*
+ * Host Sleep, mwifiex sta_cmd.c:333-395 / fw.h:1339-1360.
+ * Configure sends conditions 0 (HS_CFG_COND_DEF) and the PS-in-HS TLV; the
+ * firmware answers with EVENT_HS_ACT_REQ, and mwHsActivate() completes it.
+ */
+bool
+ItlMw8897::mwHsEnable()
+{
+    if (!fSoftc.hsOn)
+        return false;
+    MwHsCfgFull hs;
+    memset(&hs, 0, sizeof(hs));
+    hs.cfg.action     = 0x0001;             /* HS_CONFIGURE                  */
+    hs.cfg.conditions = 0;                  /* HS_CFG_COND_DEF               */
+    hs.cfg.gpio       = 0xFF;               /* HS_CFG_GPIO_DEF               */
+    hs.cfg.gap        = 0xFF;               /* HS_CFG_GAP_DEF                */
+    hs.tlv.type       = 0x01B5;             /* TLV_TYPE_PS_PARAMS_IN_HS      */
+    hs.tlv.len        = 8;
+    hs.tlv.hsWakeInterval = 100;            /* HS_DEF_WAKE_INTERVAL          */
+    hs.tlv.hsInactTimeout = 50;             /* HS_DEF_INACTIVITY_TIMEOUT     */
+
+    UInt8 *resp = NULL;
+    UInt16 size = 0, result = 0;
+    if (!hwSendCommand(HOSTCMD_HS_CFG_ENH, 1, sizeof(hs), &hs, 1000,
+                       &resp, &size, &result)) {
+        MWLOG("hs: configure got no response");
+        return false;
+    }
+    fSoftc.hsConfigured = 1;
+    MWLOG("hs: configured result=0x%04x", result);
+    return result == 0;
+}
+
+bool
+ItlMw8897::mwHsActivate()
+{
+    if (!fSoftc.hsOn)
+        return false;
+    MwHsActCmd act;
+    act.action   = 0x0002;                  /* HS_ACTIVATE                   */
+    act.respCtrl = 0x0001;                  /* RESP_NEEDED                   */
+    UInt8 *resp = NULL;
+    UInt16 size = 0, result = 0;
+    if (!hwSendCommand(HOSTCMD_HS_CFG_ENH, 1, sizeof(act), &act, 1000,
+                       &resp, &size, &result)) {
+        MWLOG("hs: activate got no response");
+        return false;
+    }
+    if (result == 0) {
+        fSoftc.hsActivated = 1;
+        MWLOG("hs: activated");
+    } else {
+        MWLOG("hs: activate result=0x%04x", result);
+    }
+    return result == 0;
+}
+
+bool
+ItlMw8897::mwHsCancel()
+{
+    if (!fSoftc.hsOn)
+        return false;
+    MwHsCfgCmd hs;
+    memset(&hs, 0, sizeof(hs));
+    hs.action     = 0x0001;                 /* HS_CONFIGURE                  */
+    hs.conditions = 0xFFFFFFFFu;            /* HS_CFG_CANCEL                 */
+    hs.gpio       = 0xFF;
+    hs.gap        = 0xFF;
+    UInt8 *resp = NULL;
+    UInt16 size = 0, result = 0;
+    if (!hwSendCommand(HOSTCMD_HS_CFG_ENH, 1, sizeof(hs), &hs, 1000,
+                       &resp, &size, &result)) {
+        MWLOG("hs: cancel got no response");
+        return false;
+    }
+    fSoftc.hsConfigured = 0;
+    fSoftc.hsActivated = 0;
+    fSoftc.hsCancelled++;
+    MWLOG("hs: cancelled result=0x%04x", result);
+    return result == 0;
+}
+
+/*
+ * Auto Deep Sleep (PS_MODE_ENH EN/DIS_AUTO_PS, BITMAP_AUTO_DS) with the
+ * deep_sleep_timeout TLV; mwifiex sta_cmd.c:2497-2504, cmdevt.c:1353-1378.
+ */
+bool
+ItlMw8897::mwAutoDsSet(bool on)
+{
+    if (!fSoftc.autoDsOn)
+        return false;
+    MwPsEnhCmd ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.action   = on ? 0x00FF : 0x00FE;     /* EN_AUTO_PS / DIS_AUTO_PS      */
+    ps.psBitmap = 0x0001;                   /* BITMAP_AUTO_DS                */
+    UInt16 len = 4;
+    if (on) {
+        ps.tlv.ds.type = 0x0173;             /* TLV_TYPE_AUTO_DS_PARAM        */
+        ps.tlv.ds.len = 2;
+        ps.tlv.ds.deepSleepTimeout = 100;    /* DEEP_SLEEP_IDLE_TIME          */
+        len = (UInt16)(4 + sizeof(ps.tlv.ds));
+    }
+    UInt8 *resp = NULL;
+    UInt16 size = 0, result = 0;
+    if (!hwSendCommand(HOSTCMD_PS_MODE_ENH, 1, len, &ps, 1000,
+                       &resp, &size, &result) || result != 0) {
+        fSoftc.autoDsFails++;
+        MWLOG("autods: %s failed (result=0x%04x)", on ? "enable" : "disable",
+              result);
+        return false;
+    }
+    if (on) {
+        fSoftc.autoDsEnables++;
+        MWLOG("autods: enabled (idle_timeout=100)");
+    } else {
+        MWLOG("autods: disabled");
+    }
+    return true;
+}
+
+/*
+ * 802.11 Power Save (PS_MODE_ENH EN/DIS_AUTO_PS, BITMAP_STA_PS) plus the
+ * mwifiex PS parameter TLV. UAPSD is not enabled: the capability of this
+ * firmware/AP pair is still unverified (design §5.2).
+ */
+bool
+ItlMw8897::mwPsModeSet(bool on)
+{
+    if (!fSoftc.psModeOn)
+        return false;
+    MwPsEnhCmd ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.action   = on ? 0x00FF : 0x00FE;
+    ps.psBitmap = 0x0010;                   /* BITMAP_STA_PS                 */
+    UInt16 len = 4;
+    if (on) {
+        ps.tlv.ps.type = 0x0172;             /* TLV_TYPE_PS_PARAM             */
+        ps.tlv.ps.len = sizeof(MwPsParam);
+        /*
+         * The seven parameters are the adapter defaults mwifiex starts with
+         * (main.c:318-442): no null-packet interval, one DTIM, three missed
+         * beacons, listen interval 1, ad-hoc wake 0, mode 0, delay 0.
+         */
+        ps.tlv.ps.param.nullPktInterval = 0;
+        ps.tlv.ps.param.multipleDtims = 1;
+        ps.tlv.ps.param.bcnMissTimeout = 3;
+        ps.tlv.ps.param.localListenInterval = 1;
+        ps.tlv.ps.param.adhocWakePeriod = 0;
+        ps.tlv.ps.param.mode = 0;
+        ps.tlv.ps.param.delayToPs = 0;
+        len = (UInt16)(4 + sizeof(ps.tlv.ps));
+    }
+    UInt8 *resp = NULL;
+    UInt16 size = 0, result = 0;
+    if (!hwSendCommand(HOSTCMD_PS_MODE_ENH, 1, len, &ps, 1000,
+                       &resp, &size, &result) || result != 0) {
+        MWLOG("psmode: %s failed (result=0x%04x)", on ? "enable" : "disable",
+              result);
+        return false;
+    }
+    fSoftc.psModeApplied = on ? 1u : 0u;
+    if (on) {
+        fSoftc.psModeEnables++;
+        MWLOG("psmode: enabled (STA_PS)");
+    } else {
+        fSoftc.psModeDisables++;
+        MWLOG("psmode: disabled");
+    }
+    return true;
+}
+
 /*
  * CHAN_REGION_CFG get (Windows fn-chanregion; fw.h:2329 + sta_cmdresp.c:1126).
  *
@@ -8881,6 +12034,19 @@ bool
 ItlMw8897::hwRadioBringUp()
 {
     mwReReadBootArgs();
+    mwPsReset("radio bring-up");
+    /*
+     * IEEE80211_C_PMGT is advertised only when ps_mode=1. The default stays
+     * exactly 830bb4f3's caps (no PMGT), so net80211 cannot turn PS on by
+     * itself.
+     */
+    if (fSoftc.psModeOn)
+        fSoftc.ic.ic_caps |= IEEE80211_C_PMGT;
+    else
+        fSoftc.ic.ic_caps &= ~IEEE80211_C_PMGT;
+    /* Cleared until the *whole* sequence (including FUNC_INIT/MAC/RECONF)
+     * succeeds; the service loop treats radioUp as "the chip is usable". */
+    fSoftc.radioUp = false;
 
     if (!fSoftc.hwEnabled) {
         /* First device I/O of the whole driver: BAR2 map + enables, done here so
@@ -8889,6 +12055,19 @@ ItlMw8897::hwRadioBringUp()
             MWLOG("radio: BAR2 not available, cannot start firmware");
             return false;
         }
+    }
+
+    /* Boot-only rail experiment: runs on the boot ROM, before any firmware
+     * download, and only when the tune file says rail_test=1. */
+    if (fSoftc.railTest && !fSoftc.railTestDone) {
+        fSoftc.railTestDone = 1;
+        MWLOG("rail: boot test armed (rail_test=1)");
+        (void)mwGpioRailTest();
+    }
+    if (fSoftc.d3coldTest && !fSoftc.d3coldDone) {
+        fSoftc.d3coldDone = 1;
+        MWLOG("d3cold: boot test armed (d3cold=1)");
+        (void)mwAcpiD3coldTest();
     }
 
     if (fSoftc.fwDma == NULL)
@@ -8926,7 +12105,6 @@ ItlMw8897::hwRadioBringUp()
     const MwHwSpec *s = (const MwHwSpec *)resp;
     memcpy(fSoftc.mac, s->permanent_addr, 6);
     fSoftc.macValid = true;
-    fSoftc.radioUp  = true;
     MWLOG("radio: hw_spec if_ver=0x%04x ver=0x%04x fw=0x%08x ant=%u cap=0x%08x",
           s->hw_if_version, s->version, s->fw_release_number,
           s->number_of_antenna, s->fw_cap_info);
@@ -9089,7 +12267,7 @@ ItlMw8897::hwRadioBringUp()
      * wedged firmware cannot block boot) and until this point nothing had
      * updated the address ieee80211_ifattach() copied into the ifnet. Two
      * different addresses were therefore in play: the firmware transceived as
-     * <private-mac> while the ifnet claimed <private-mac>.
+     * bc:83:85:11:11:f6 while the ifnet claimed 02:88:97:de:ad:01.
      *
      * The firmware converts 802.11 -> Ethernet, so everything it delivers is
      * addressed to whatever the AP had on air. Measured 2026-10-29 22:24
@@ -9097,7 +12275,7 @@ ItlMw8897::hwRadioBringUp()
      * by the owner and by `scan: AP0 ... rsn=0`): the assoc was accepted
      * (aid=0xc008), four frames were transmitted, and then NOT ONE unicast
      * frame was ever delivered - all eight received frames were
-     * `dst=<private-mac>`, no DHCP server answered the broadcast DISCOVER,
+     * `dst=ff:ff:ff:ff:ff:ff`, no DHCP server answered the broadcast DISCOVER,
      * and en4 fell back to 169.254.144.212.
      *
      * This driver logs every frame the firmware hands over BEFORE the stack
@@ -9144,7 +12322,7 @@ ItlMw8897::hwRadioBringUp()
              * ifnet.  if_setlladdr() is only the itl80211 shim
              * (_if_ether.h:267-271): it writes ac_enaddr, but the BSD
              * ifnet keeps the placeholder, so both `ifconfig en4 ether`
-             * and the DHCP client's chaddr stay at <private-mac>.
+             * and the DHCP client's chaddr stay at 02:88:97:de:ad:01.
              *
              * ifnet_set_lladdr() is a public KPI
              * (Kernel.framework/Headers/net/kpi_interface.h:1591, symbol
@@ -9241,6 +12419,10 @@ ItlMw8897::hwRadioBringUp()
     if (fSoftc.reChanRegion)
         mwReQueryChanRegion();
 
+    /* Only now is the chip fully initialised (fw + rings + HW spec + init
+     * commands). Setting this earlier left radioUp=1 when FUNC_INIT or
+     * MAC_ADDRESS failed, which let the service loop touch a half-dead chip. */
+    fSoftc.radioUp = true;
     return true;
 }
 

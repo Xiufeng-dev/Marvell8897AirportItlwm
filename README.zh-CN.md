@@ -28,13 +28,13 @@
 
 ## 下载与安装
 
-fix19 压缩包目前只保留在本机准备目录，**尚未纳入公开 Git 历史或发行附件**。当前源码快照没有包含该二进制的完整对应源码/构建输入，固件再分发条款也尚待核实。待这些材料齐备后，再添加合规的二进制发行包。
+fix19 包可从 [GitHub Release](https://github.com/walker60474-code/Marvell8897AirportItlwm/releases/tag/fix19) 下载：`Marvell8897AirportItlwm-fix19.zip`。压缩包含 Monterey kext 和安装说明。安装前请阅读发行说明并核对校验和。该包仍属实验版本，目前只在所列 Surface Pro 4 配置上验证。
 
 ## 源码与构建
 
-本仓库准备副本包含 HAL 源码和 AirportItlwm 覆盖文件，但不包含完整 AirportItlwm 上游树及固件材料，**目前不能独立重建 fix19 二进制**。本机准备目录中保留的 fix19 包与此源码快照不是同一构建版本；请勿将两者视为可复现的一组源代码与产物。
+本仓库中的 HAL 和 AirportItlwm 覆盖文件与 fix19 构建记录中的源码哈希一致，详见 [BUILD_INFO.md](BUILD_INFO.md)。完整且未修改的 AirportItlwm v2.2.0 上游树未包含在本仓库中，构建时需另行取得。所需 Marvell 固件以独立二进制形式提供，并受单独的再分发条款约束，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。清单记录了固件输入与构建时生成的固件封装文件。
 
-构建需要 AirportItlwm v2.2.0、macOS Kernel SDK、Xcode 和适用于目标系统的构建环境。原项目的完整构建/部署说明仍在整理，后续会补充可复现步骤与依赖版本。
+匹配构建需要 AirportItlwm v2.2.0、Monterey macOS Kernel SDK、Xcode 14.2 和清单中标识的固件输入。先运行 `python tools/generate_fw_image.py firmware/pcie8897_uapsta.bin kext/Marvell8897/FwImage.cpp` 生成本地固件封装，再将覆盖文件应用到上游树。生成的封装文件会被 Git 忽略，因为固件许可只允许二进制再分发。本仓库提供源码快照及覆盖文件，不是可直接打开构建的完整 Xcode 工程树。
 
 ## 相关先行工作与“首个”范围
 

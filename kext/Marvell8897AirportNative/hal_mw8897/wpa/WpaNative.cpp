@@ -606,7 +606,7 @@ ItlMw8897::hwInstallKey(UInt16 keyInfo, UInt16 keyLen, const UInt8 *key,
      * The GTK index comes from msg3's key_info bits 4..5; the AP encrypts
      * broadcast/multicast with exactly that index. Installing it at 0 made the
      * AP unable to decrypt our broadcast ARP - measured 22:34: the AP kept
-     * ARPing for <private-ip> although we answered every request, so it never
+     * ARPing for 10.226.210.220 although we answered every request, so it never
      * learned our MAC and could not deliver any unicast reply either.
      */
     body[12] = (UInt8)(keyIdx & 0x0f);      /* key_idx */

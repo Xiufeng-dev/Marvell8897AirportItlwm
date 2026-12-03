@@ -16,6 +16,12 @@
 #include <crypto/sha1.h>
 #include <net80211/ieee80211_priv.h>
 #include <net80211/ieee80211_var.h>
+/*
+ * The HAL is fixed at build time (fHalService = ItlMw8897), and system sleep
+ * needs methods that ItlHalService does not declare, so the concrete type is
+ * included here instead of widening the upstream interface.
+ */
+#include <HAL/ItlMw8897.hpp>
 
 #define super IO80211Controller
 OSDefineMetaClassAndStructors(AirportItlwm, IO80211Controller);
@@ -1057,7 +1063,12 @@ void AirportItlwm::setPowerStateOff()
      * 2026-10-31). The owner's decision is that the card must behave the same
      * on battery as on AC, so both states leave the interface running; the
      * chip is only torn down by detach() on driver unload.
+     *
+     * System sleep is different from a battery power-state cycle: upstream
+     * masks the host interrupt in mwifiex_pcie_suspend(), and on this platform
+     * the rail is cut while asleep, so the chip comes back as a bare boot ROM.
      */
+    ((ItlMw8897 *)fHalService)->hwSuspendPrep();
     pmPolicyMaker->acknowledgeSetPowerState();
 }
 
@@ -1076,6 +1087,14 @@ void AirportItlwm::setPowerStateOn()
      * fine. enableAdapter() is idempotent (the HAL reports "already up" when
      * IFF_UP is already set), so calling it on a plain power-on is safe.
      */
+    /*
+     * Re-initialise the chip first: after hibernation the rail was cut, so the
+     * BAR, the firmware and both rings are gone and only the boot ROM answers.
+     * hwResumeInit() restores the BAR, re-downloads the firmware and re-arms
+     * MAC_CONTROL; then the interface can be brought up as usual.
+     */
+    if (!((ItlMw8897 *)fHalService)->hwResumeInit())
+        XYLog("resume init failed; interface left down\n");
     if (fNetIf != nullptr)
         enableAdapter(fNetIf);
     pmPolicyMaker->acknowledgeSetPowerState();

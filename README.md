@@ -30,7 +30,7 @@ This is a bounded test on one machine. It does not establish long-term reliabili
 
 ## Download and install
 
-The fix19 package is present only in the local preparation folder. It is **not included in the public Git history or release assets yet** because the complete corresponding source/build inputs and firmware redistribution terms have not been resolved. A compatible binary release can be added after those materials are ready.
+The [fix19 release](https://github.com/walker60474-code/Marvell8897AirportItlwm/releases/tag/fix19) provides `Marvell8897AirportItlwm-fix19.zip`. The archive contains the Monterey kext and its install instructions. Check the release notes and checksum before installing. The package is experimental and was validated only on the listed Surface Pro 4 configuration.
 
 ## Known limitations
 
@@ -42,9 +42,9 @@ The fix19 package is present only in the local preparation folder. It is **not i
 
 ## Source and build status
 
-This prepared repository snapshot contains the HAL source and the AirportItlwm overlay files. It does **not** include the complete AirportItlwm upstream tree or all firmware/build inputs, and cannot independently reproduce the bundled fix19 binary. The source snapshot and binary are from different revisions; they are not a reproducible source/artifact pair.
+The HAL and AirportItlwm overlay files in this repository match the source hashes recorded for fix19 in [BUILD_INFO.md](BUILD_INFO.md). The complete, unmodified AirportItlwm v2.2.0 tree is not vendored; obtain that upstream release separately. The required Marvell firmware is provided as a separate binary under its own redistribution terms, documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The manifest records the firmware input and the generated firmware wrapper used by the build.
 
-A reproducible build requires AirportItlwm v2.2.0, the matching macOS Kernel SDK, Xcode, and the required firmware materials. Complete build instructions and pinned dependency details are not yet included.
+A matching build requires AirportItlwm v2.2.0, the Monterey macOS Kernel SDK, Xcode 14.2, and the firmware input identified in the manifest. Generate the local firmware wrapper with `python tools/generate_fw_image.py firmware/pcie8897_uapsta.bin kext/Marvell8897/FwImage.cpp`, then apply the listed overlay to the upstream tree. The generated wrapper is ignored by Git because the firmware license permits binary redistribution only. This repository is a source snapshot plus overlay, not a self-contained Xcode build tree.
 
 ## First known native Wi-Fi implementation
 

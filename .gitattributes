@@ -1,0 +1,6 @@
+# Preserve byte-for-byte source hashes listed in BUILD_INFO.md.
+*.cpp -text
+*.hpp -text
+*.plist -text
+*.pbxproj -text
+*.bin binary
