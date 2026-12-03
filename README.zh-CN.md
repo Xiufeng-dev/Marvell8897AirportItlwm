@@ -28,7 +28,7 @@
 
 ## 下载与安装
 
-fix19 包可从 [GitHub Release](https://github.com/walker60474-code/Marvell8897AirportItlwm/releases/tag/fix19) 下载：`Marvell8897AirportItlwm-fix19.zip`。压缩包含 Monterey kext 和安装说明。安装前请阅读发行说明并核对校验和。该包仍属实验版本，目前只在所列 Surface Pro 4 配置上验证。
+fix19 包可从 [GitHub Release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/releases/tag/fix19) 下载：`Marvell8897AirportItlwm-fix19.zip`。压缩包含 Monterey kext 和安装说明。安装前请阅读发行说明并核对校验和。该包仍属实验版本，目前只在所列 Surface Pro 4 配置上验证。
 
 ## 源码与构建
 

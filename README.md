@@ -30,7 +30,7 @@ This is a bounded test on one machine. It does not establish long-term reliabili
 
 ## Download and install
 
-The [fix19 release](https://github.com/walker60474-code/Marvell8897AirportItlwm/releases/tag/fix19) provides `Marvell8897AirportItlwm-fix19.zip`. The archive contains the Monterey kext and its install instructions. Check the release notes and checksum before installing. The package is experimental and was validated only on the listed Surface Pro 4 configuration.
+The [fix19 release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/releases/tag/fix19) provides `Marvell8897AirportItlwm-fix19.zip`. The archive contains the Monterey kext and its install instructions. Check the release notes and checksum before installing. The package is experimental and was validated only on the listed Surface Pro 4 configuration.
 
 ## Known limitations
 
