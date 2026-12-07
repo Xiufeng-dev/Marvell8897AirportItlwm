@@ -14,7 +14,7 @@ This project brings the 88W8897 (`11ab:2b38`) in the Surface Pro 4 to macOS thro
 |---|---|---|
 | PCIe initialization and firmware startup | Implemented | Marvell 88W8897 PCIe (`11ab:2b38`) |
 | Native Wi-Fi interface | Tested | Scanning, association, and IP traffic on the target system |
-| WPA2-Personal | Implemented and hardware-tested | HAL handles the four-way handshake and key installation; a network PSK is required |
+| WPA2-Personal | Implemented and hardware-tested | HAL handles the four-way handshake and key installation. It uses the 32-byte PMK supplied by the system when present, otherwise a PSK from the PSK file or boot-arg |
 | 802.11n / HT | Enabled | Current operating target |
 | 802.11ac / VHT | Experimental | Disabled by default; 80 MHz operation has had severe throughput problems |
 | RX Block Ack aggregation | Disabled by default | Enabling RX BA was observed to trigger RX stalls sooner |
@@ -24,16 +24,19 @@ This project brings the 88W8897 (`11ab:2b38`) in the Surface Pro 4 to macOS thro
 
 ## Hardware validation
 
-The **fix19** package corrects RX ring rollover-phase handling. On the target Surface Pro 4, recorded tests include a 45-minute single-stream run, a one-hour local HTTP transfer with 7,157,879 received frames at approximately 2.5–2.7 MB/s, AP switching with WPA2 traffic, and one hibernate/wake cycle. No RX stall was observed during the reported network tests; after the tested wake cycle, the interface reacquired an address and ping and HTTP checks succeeded. The package notes omit private addresses, SSIDs, and credential values.
+The **fix20** package fixes WPA2 key entry: an empty key handed over by the system is no longer treated as a PMK, and the four-way handshake now completes with the system-supplied key. On the target Surface Pro 4 the rebooted system associated on 5 GHz and recorded `wpa.src=3`, `msg1=1`, `msg2ok=2`, `msg3=1`, `keyptk=0`, `installed=1`, `port.open=1`, followed by DHCP, gateway ping 3/3 and HTTP 200.
+
+The previous **fix19** package corrected RX ring rollover-phase handling. Recorded tests include a 45-minute single-stream run, a one-hour local HTTP transfer with 7,157,879 received frames at approximately 2.5–2.7 MB/s, AP switching with WPA2 traffic, and one hibernate/wake cycle. No RX stall was observed during the reported network tests; after the tested wake cycle, the interface reacquired an address and ping and HTTP checks succeeded. The package notes omit private addresses, SSIDs, and credential values.
 
 These are bounded tests on one machine. One successful hibernate/wake cycle does not establish general sleep support, repeated-cycle reliability, or stability after wake beyond the recorded checks. The results also do not establish long-term reliability or compatibility with other hardware, firmware, access points, or macOS versions.
 
 ## Download and install
 
-The [fix19 release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/releases/tag/fix19) provides `Marvell8897AirportItlwm-fix19.zip`. The archive contains the Monterey kext and its install instructions. Check the release notes and checksum before installing. The package is experimental and was validated only on the listed Surface Pro 4 configuration.
+The [fix20 release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/releases/tag/fix20) provides `Marvell8897AirportItlwm-fix20.zip`. The archive contains the Monterey kext and its install instructions. Check the release notes and checksum before installing. The package is experimental and was validated only on the listed Surface Pro 4 configuration.
 
 ## Known limitations
 
+- Only WPA2-Personal with CCMP is implemented. WPA3-SAE, networks requiring PMF/802.11w, TKIP group ciphers and 802.1X/enterprise authentication are not supported.
 - RX stalls remain possible during longer runs; the firmware-side root cause is not known.
 - Network switching is limited. Switching while connected may require disconnecting first.
 - VHT and RX Block Ack are disabled by default due to data-path stability and throughput issues.
@@ -42,7 +45,7 @@ The [fix19 release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/relea
 
 ## Source and build status
 
-The HAL and AirportItlwm overlay files in this repository match the source hashes recorded for fix19 in [BUILD_INFO.md](BUILD_INFO.md). The complete, unmodified AirportItlwm v2.2.0 tree is not vendored; obtain that upstream release separately. The required Marvell firmware is provided as a separate binary under its own redistribution terms, documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The manifest records the firmware input and the generated firmware wrapper used by the build.
+The HAL and AirportItlwm overlay files in this repository match the source hashes recorded for fix20 in [BUILD_INFO.md](BUILD_INFO.md). The complete, unmodified AirportItlwm v2.2.0 tree is not vendored; obtain that upstream release separately. The required Marvell firmware is provided as a separate binary under its own redistribution terms, documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The manifest records the firmware input and the generated firmware wrapper used by the build.
 
 A matching build requires AirportItlwm v2.2.0, the Monterey macOS Kernel SDK, Xcode 14.2, and the firmware input identified in the manifest. Generate the local firmware wrapper with `python tools/generate_fw_image.py firmware/pcie8897_uapsta.bin kext/Marvell8897/FwImage.cpp`, then apply the listed overlay to the upstream tree. The generated wrapper is ignored by Git because the firmware license permits binary redistribution only. This repository is a source snapshot plus overlay, not a self-contained Xcode build tree.
 

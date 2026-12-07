@@ -199,8 +199,31 @@ void AirportItlwm::associateSSID(uint8_t *ssid, uint32_t ssid_len, const struct 
         XYLog("%s %d\n", __FUNCTION__, __LINE__);
         wpa.i_akms |= IEEE80211_WPA_AKM_PSK | IEEE80211_WPA_AKM_SHA256_PSK;
         wpa.i_enabled = 1;
-        memcpy(ic->ic_psk, key, sizeof(ic->ic_psk));
-        ic->ic_flags |= IEEE80211_F_PSK;
+        /*
+         * ad_key.key is a PMK only when key_len says it is.
+         *
+         * airportd derives the PMK and hands over 32 bytes for a WPA2
+         * network, but a preliminary association (the password dialog is
+         * still open) or a keychain miss delivers key_len == 0 with a zeroed
+         * buffer. fix19 and earlier copied those 32 bytes unconditionally,
+         * so the HAL answered msg1 with an all-zero PMK: the AP rejected
+         * msg2, msg3 never arrived, the firmware port stayed closed and DHCP
+         * could not start. That is also what produced wpa.pmkfp=de8a847b
+         * (SHA-1 of 32 zero bytes).
+         *
+         * 8..63 bytes is a passphrase, not a PMK. The HAL's PSK file and
+         * boot-arg path derives a passphrase with PBKDF2 over the SSID, so
+         * leave F_PSK clear here rather than feeding raw text to the PRF.
+         */
+        if (key != NULL && key_len == sizeof(ic->ic_psk)) {
+            memcpy(ic->ic_psk, key, sizeof(ic->ic_psk));
+            ic->ic_flags |= IEEE80211_F_PSK;
+        } else {
+            memset(ic->ic_psk, 0, sizeof(ic->ic_psk));
+            ic->ic_flags &= ~IEEE80211_F_PSK;
+            XYLog("WPA key from airportd is %u bytes (a 32-byte PMK is required); "
+                  "using the PSK file or boot-arg instead\n", key_len);
+        }
         ieee80211_ioctl_setwpaparms(ic, &wpa);
     }
     if (authtype_upper & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA2 | APPLE80211_AUTHTYPE_SHA256_8021X)) {

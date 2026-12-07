@@ -1,3 +1,25 @@
+# fix20
+
+## Summary
+
+Fix WPA2 key entry for the Marvell 88W8897. The driver copied 32 bytes from airportd's `ad_key` and marked them as a PMK without checking `key_len`. A preliminary association, or a join with no keychain entry for the SSID, delivers an empty buffer; the HAL then answered the AP's msg1 with an all-zero PMK, the msg2 MIC was rejected, msg3 never arrived, and DHCP could not start. The old diagnostic fingerprint `de8a847b` is SHA-1 of 32 zero bytes.
+
+## Changes
+
+- Accept `ad_key` only when `key_len == 32`; otherwise clear `IEEE80211_F_PSK` and `ic_psk` so the HAL falls back to the PSK file or boot-arg.
+- Ignore an all-zero system PMK even when the flag is set, and log it.
+- Keep passphrases (8–63 bytes) on the PSK-file/boot-arg path, where PBKDF2 over the SSID derives the PMK.
+
+## Validation recorded by the project
+
+- Build hash: `c4a3b79f942c9a32236b9f6bd362a1060445ff7900c3ba0fe0a61fa57e1af9d7`.
+- On one Surface Pro 4 running macOS 12.7.6, the rebooted system associated on 5 GHz and completed the handshake with the system key: `wpa.src=3`, `pmkfp=53466174` (not the zero-key `de8a847b`), `msg1=1`, `msg2ok=2`, `msg3=1`, `keyptk=0`, `keygtk=0`, `installed=1`.
+- `port.open=1`, `cmd.timeouts=0`, `link.datalost=0`; DHCP BOUND, gateway ping 3/3, HTTP 200.
+
+These results are from one machine and do not establish compatibility or long-term stability on other systems. The notes omit private addresses, SSIDs and credential values.
+
+See the fix20 ZIP's README for installation, verification and rollback commands.
+
 # fix19
 
 ## Summary

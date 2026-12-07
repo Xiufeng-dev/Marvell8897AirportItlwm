@@ -430,12 +430,34 @@ ItlMw8897::mwWpaPrepare()
         bzero(probe, sizeof(probe));
     }
     if ((ic->ic_flags & IEEE80211_F_PSK) != 0 && !skipSystemKey) {
-        memcpy(gWpa.pmk, ic->ic_psk, sizeof(gWpa.pmk));
-        systemPmk = true;
-        gWpa.keySrc = 3;
-        MWLOG("wpa: PMK taken from the system key for \"%.*s\" (password typed in "
-              "System Settings or the Keychain)",
-              (int)ni->ni_esslen, (const char *)ni->ni_essid);
+        /*
+         * A zero PMK is not a key. airportd hands an empty ad_key on a
+         * preliminary association or when the keychain has nothing for this
+         * SSID; fix20 also refuses to set F_PSK for a non-32-byte key, and
+         * this guard keeps a 32-byte all-zero buffer from reaching the PRF.
+         * Measured 2026-11-06: wpa.pmkfp=de8a847b is SHA-1 of 32 zero bytes,
+         * and that PMK produced msg1/msg2 but never msg3 - exactly "password
+         * entered, handshake never completes".
+         */
+        bool nonZero = false;
+        for (UInt32 i = 0; i < (UInt32)sizeof(gWpa.pmk); i++) {
+            if (ic->ic_psk[i] != 0) {
+                nonZero = true;
+                break;
+            }
+        }
+        if (nonZero) {
+            memcpy(gWpa.pmk, ic->ic_psk, sizeof(gWpa.pmk));
+            systemPmk = true;
+            gWpa.keySrc = 3;
+            MWLOG("wpa: PMK taken from the system key for \"%.*s\" (password typed in "
+                  "System Settings or the Keychain)",
+                  (int)ni->ni_esslen, (const char *)ni->ni_essid);
+        } else {
+            MWLOG("wpa: the system key for \"%.*s\" is all zero (empty ad_key) - "
+                  "ignoring it and using the PSK file/boot-arg",
+                  (int)ni->ni_esslen, (const char *)ni->ni_essid);
+        }
     }
 
     /*
