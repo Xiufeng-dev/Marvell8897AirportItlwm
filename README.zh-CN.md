@@ -30,7 +30,13 @@
 
 ## 下载与安装
 
-fix20 包可从 [GitHub Release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/releases/tag/fix20) 下载：`Marvell8897AirportItlwm-fix20.zip`。压缩包含 Monterey kext 和安装说明。安装前请阅读发行说明并核对校验和。该包仍属实验版本，目前只在所列 Surface Pro 4 配置上验证。
+fix20 包可从 [GitHub Release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/releases/tag/fix20) 下载：`Marvell8897AirportItlwm-fix20.zip`。解压后在该目录打开终端执行：
+
+```sh
+sudo bash install.sh
+```
+
+脚本会校验哈希、备份旧 kext、安装、等待“系统设置 → 隐私与安全性”的批准、提交 AuxKC，并询问是否重启。手工命令见包内 `README.md`；注意必须先删除旧 bundle 再复制，且 `kmutil load` 不要加 `-z`。安装前请阅读发行说明并核对校验和。该包仍属实验版本，目前只在所列 Surface Pro 4 配置上验证。
 
 ## 源码与构建
 

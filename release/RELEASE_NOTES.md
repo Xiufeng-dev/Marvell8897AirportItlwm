@@ -10,10 +10,12 @@ Only WPA2-Personal with CCMP is implemented; WPA3-SAE, networks requiring PMF/80
 
 ## Package verification
 
-- ZIP SHA-256: `c4305b2f2a2b59f49a298335bc74526049311c55550ece71406f12206d6b7051`
+- ZIP SHA-256: `c093a835822078eb24058b0fcd7397786e3ed4342497af2a5a6232d5ca1b77e2`
 - Kext SHA-256: `c4a3b79f942c9a32236b9f6bd362a1060445ff7900c3ba0fe0a61fa57e1af9d7`
 - Source hashes: [`BUILD_INFO.md`](../BUILD_INFO.md)
 
 Bilingual README and changelog; test notes anonymized; Marvell firmware notice included in the ZIP.
+
+The ZIP now includes `install.sh`. Extract the archive and run `sudo bash install.sh` from that folder; it verifies the binary hash, backs up an existing kext, installs it, waits for the privacy approval, commits the auxiliary collection and offers to reboot. The manual commands also changed: remove the old bundle before copying, and do not pass `-z` to `kmutil load` (it skips the approval check).
 
 Read the included `README.md` before installation. This experimental package targets AirportItlwm for Monterey on a Surface Pro 4 with Marvell 88W8897. Firmware use is limited to Marvell silicon products; the required notice and restrictions are included as `THIRD_PARTY_NOTICES.md`.

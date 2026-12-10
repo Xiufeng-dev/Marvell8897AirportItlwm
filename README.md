@@ -32,7 +32,13 @@ These are bounded tests on one machine. One successful hibernate/wake cycle does
 
 ## Download and install
 
-The [fix20 release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/releases/tag/fix20) provides `Marvell8897AirportItlwm-fix20.zip`. The archive contains the Monterey kext and its install instructions. Check the release notes and checksum before installing. The package is experimental and was validated only on the listed Surface Pro 4 configuration.
+The [fix20 release](https://github.com/Xiufeng-dev/Marvell8897AirportItlwm/releases/tag/fix20) provides `Marvell8897AirportItlwm-fix20.zip`. Extract the archive, open Terminal in that folder and run:
+
+```sh
+sudo bash install.sh
+```
+
+The script verifies the binary hash, backs up an existing kext, installs it, waits for the approval in System Settings → Privacy & Security, commits the auxiliary collection and offers to reboot. The manual commands are in the included `README.md`; note that the old bundle must be removed before copying and `kmutil load` must not use `-z`. Check the release notes and checksum before installing. The package is experimental and was validated only on the listed Surface Pro 4 configuration.
 
 ## Known limitations
 

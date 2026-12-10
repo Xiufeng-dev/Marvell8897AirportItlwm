@@ -18,6 +18,16 @@ Fix WPA2 key entry for the Marvell 88W8897. The driver copied 32 bytes from airp
 
 These results are from one machine and do not establish compatibility or long-term stability on other systems. The notes omit private addresses, SSIDs and credential values.
 
+## Package update (2026-12-10)
+
+The package was repacked with the same kext binary and a corrected installer:
+
+- `install.sh` verifies the binary hash, backs up an existing bundle, installs it, waits for the privacy approval, commits the auxiliary collection and offers to reboot.
+- The manual commands now remove the old bundle first. `cp -R` over an existing bundle nested the new kext inside it, so the old binary kept loading.
+- `kmutil load -p` no longer uses `-z`; that flag skipped the approval check.
+- Quarantine is cleared and the executable bit is set explicitly.
+- Rollback uses the script's own backup directory instead of a developer path.
+
 See the fix20 ZIP's README for installation, verification and rollback commands.
 
 # fix19
